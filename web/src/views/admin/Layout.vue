@@ -49,6 +49,7 @@ const titles: Record<string, string> = {
   AdminOrders: '订单管理', AdminWarehouse: '仓库管理', AdminMaintenance: '维保管理',
   AdminAlarms: '异常管理', AdminStatistics: '统计分析', AdminDevices: '设备管理', AdminSettings: '系统设置',
   AdminERP: 'ERP对接', AdminVehicles: '载具管理', AdminLineConfig: '产线配置', AdminSiteConfig: '现场配置',
+  AdminTrace: '全链追溯',
 }
 const currentTitle = computed(() => titles[activeKey.value] || 'IGH 管理后台')
 
