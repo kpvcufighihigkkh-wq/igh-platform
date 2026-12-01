@@ -64,7 +64,11 @@ export default defineConfig({
     // 管理端走 Vite + 中心服务，与边端的依赖完全不同，因此分成两个项目。
     {
       name: 'admin',
-      testMatch: /app\.spec\.ts/,
+      // 允许 admin-*.spec.ts 与 app.spec.ts 并列：管理端页面多，全塞进一个
+      // 文件会互相掩盖失败原因。归属仍由 project 显式声明，而不是靠
+      // "文件名恰好包含 app.spec.ts" 这种隐式约定——后者在调整前缀时
+      // 会静默失效，测试看起来还在跑，实际已经不属于任何 project。
+      testMatch: /(app|admin-.*)\.spec\.ts$/,
       use: { baseURL: 'http://localhost:3000' },
     },
   ],

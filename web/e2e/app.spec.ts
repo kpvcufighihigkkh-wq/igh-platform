@@ -15,7 +15,7 @@ test.describe('IGH Platform v2', () => {
   test('root redirects to board (no station match)', async ({ page }) => {
     await page.goto(BASE + '/')
     await page.waitForURL('**/board/overview', { timeout: 10000 })
-    await expect(page.locator('text=IGH 智能制造平台')).toBeVisible()
+    await expect(page.locator('text=生产看板')).toBeVisible()
   })
 
   test('board overview shows KPI and charts', async ({ page }) => {
@@ -60,6 +60,18 @@ test.describe('IGH Platform v2', () => {
     await page.goto(BASE + '/station/warehouse')
     await expect(page.getByRole('heading', { name: '仓库工位' })).toBeVisible()
     await expect(page.getByText('库位状态')).toBeVisible({ timeout: 5000 })
+
+    // 占用清单直接来自 /slots，种子 WH-A 必然有占用位：
+    // 断言表头而不是具体行数，避免库位变动让测试失效。
+    // Naive UI 的 tab 不暴露 role=tab，按管理端既有写法用 .n-tabs-tab 定位。
+    await page.locator('.n-tabs-tab').filter({ hasText: '当前占用' }).click()
+    await expect(page.getByRole('columnheader', { name: '最近变动' })).toBeVisible({ timeout: 5000 })
+
+    // 出入库记录只来自 center 的 edge_events。当前实例可能是未升级的中心（404）
+    // 或已升级但无事件（空列表），两种都必须给出明确状态，不能一片空白。
+    await page.locator('.n-tabs-tab').filter({ hasText: '出入库记录' }).click()
+    await expect(page.getByText(/来源：边端 PLC 触发的 warehouse_in/)).toBeVisible()
+    await expect(page.getByText(/暂无出入库记录|当前节点未提供出入库记录接口/)).toBeVisible({ timeout: 5000 })
   })
 
   test('login and admin dashboard', async ({ page }) => {
