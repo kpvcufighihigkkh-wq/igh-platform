@@ -91,6 +91,16 @@ lot_rules:
 # 保留期：落筒记录 1 年、事件队列 30 天、ERP 队列 15 天。
 # 只归档"已处理完成"的事件和"已推送"的 ERP 队列，
 # pending / failed 的留着排查问题。
+# 自动外检（视觉检测）设备接入。
+#
+# 不配或 enabled=false 时，POST /api/v1/vision/inspect 返回 skipped，
+# 不影响落筒、判级与最终等级链路。现场有视觉设备时填设备服务地址即可，
+# 请求路径固定为 {endpoint}/api/v1/inspect。
+vision:
+  enabled: false
+  endpoint: ""            # 形如 http://192.168.2.50:9000
+  timeout_sec: 10         # 单次检测超时
+
 archive:
   enabled: false
   dir: "./archive"        # 归档文件输出目录，相对进程工作目录

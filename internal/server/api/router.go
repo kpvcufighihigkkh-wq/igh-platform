@@ -120,7 +120,7 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 		qualHandler := quality.NewHandler(qualSvc)
 		qualHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "quality", c) })
 
-		visionSvc := service.NewVisionService(service.VisionConfig{})
+		visionSvc := service.NewVisionService(visionConfig(cfg))
 		visionHandler := vision.NewHandler(qualSvc, visionSvc)
 		visionHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "quality", c) })
 
@@ -189,6 +189,18 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 func handleModules(cfg *config.ProjectConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.JSON(200, gin.H{"code": 0, "data": cfg.Modules})
+	}
+}
+
+// visionConfig 把项目配置的 vision 段转成服务配置。
+//
+// 单独抽出来便于测试：旧实现直接传空结构体，导致 /vision/inspect
+// 在任何配置下都返回 disabled，现场配了设备也无法启用。
+func visionConfig(cfg *config.ProjectConfig) service.VisionConfig {
+	return service.VisionConfig{
+		Enabled:  cfg.Vision.Enabled,
+		Endpoint: cfg.Vision.Endpoint,
+		Timeout:  cfg.Vision.TimeoutSec,
 	}
 }
 

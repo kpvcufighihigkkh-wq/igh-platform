@@ -25,8 +25,24 @@ type ProjectConfig struct {
 	// 这里这套给中心"补打标签"用。分开是因为它们通常不是同一台设备，
 	// 而且中心的打印机在厂区网络里，边端的不一定连得上中心。
 	Printers []Printer `mapstructure:"printers"`
+	// Vision 是自动外检（视觉检测）设备配置。
+	//
+	// 中心通过 HTTP 把丝饼发给视觉设备并接收判级结果。不配时不启用：
+	// 现场没有视觉设备也不会报错，只是 /vision/inspect 返回 skipped。
+	// 旧实现把服务固定用空配置构造，任何配置文件都无法启用外检。
+	Vision Vision `mapstructure:"vision"`
 	// Archive 是数据归档策略。不配则用下面的默认值，但 enabled 默认关闭。
 	Archive Archive `mapstructure:"archive"`
+}
+
+// Vision 是视觉设备接入配置。
+type Vision struct {
+	Enabled bool `mapstructure:"enabled"`
+	// Endpoint 是设备服务地址（形如 http://192.168.2.50:9000）。
+	// 请求路径固定为 {endpoint}/api/v1/inspect。
+	Endpoint string `mapstructure:"endpoint"`
+	// TimeoutSec 是单次检测超时，缺省 10 秒。
+	TimeoutSec int `mapstructure:"timeout_sec"`
 }
 
 // Archive 是数据归档配置。
