@@ -141,6 +141,7 @@ type inboundReq struct {
 	Layer        int    `json:"layer" binding:"required"`
 	OccupantType string `json:"occupant_type" binding:"required"`
 	OccupantID   int64  `json:"occupant_id" binding:"required"`
+	OccupantCode string `json:"occupant_code"`
 	LotID        *int64 `json:"lot_id"`
 }
 
@@ -179,7 +180,7 @@ func (h *Handler) inbound(c *gin.Context) {
 		lotID = *req.LotID
 	}
 	if err := h.svc.Inbound(code, req.Row, req.Col, req.Layer,
-		req.OccupantType, req.OccupantID, lotID); err != nil {
+		req.OccupantType, req.OccupantID, lotID, req.OccupantCode); err != nil {
 		// 库位不存在 → 404；库位已被占用 → 409。与边端插件的区分一致，
 		// 现场看到的提示才不会两端不一。
 		if errors.Is(err, gorm.ErrRecordNotFound) {

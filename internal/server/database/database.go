@@ -72,10 +72,53 @@ func AutoMigrate(db *gorm.DB) error {
 		&model.EdgeUpdateLog{},
 		// 边端事件幂等表：以 (edge_id, event_id) 唯一约束保证"至少一次投递不产生重复业务"
 		&model.EdgeEventRecord{},
+		// 边端手工操作幂等表：以 (edge_id, op_key) 唯一约束保证同一次业务事实只应用一次
+		&model.EdgeOp{},
 	); err != nil {
 		return err
 	}
-	return ensureDoffingUniqueIndex(db)
+	if err := ensureDoffingUniqueIndex(db); err != nil {
+		return err
+	}
+	return ensureTrolleyRFIDIndex(db)
+}
+
+// ensureTrolleyRFIDIndex 把 trolleys.rf_id 的唯一索引改为"仅非空值唯一"。
+//
+// 现场多数料车没有 RFID，模型里该列是 string、缺省写入空串。
+// 旧的整列唯一索引会把多辆空卡油车当成重复，第二辆入库直接
+// UNIQUE failed（PostgreSQL 23505），边端本地 SQLite 同样报错。
+// 空串在业务上表示"未绑定卡"，不是同一个实体，不应参与唯一性判断。
+//
+// 已有库需要就地修正：读出索引定义，若还没有 WHERE 子句就删掉重建。
+// 已是部分索引则跳过，避免每次启动都拿锁重建。
+func ensureTrolleyRFIDIndex(db *gorm.DB) error {
+	var ddl string
+	switch db.Dialector.Name() {
+	case "postgres":
+		db.Raw(`SELECT COALESCE(indexdef, '') FROM pg_indexes
+		          WHERE tablename = 'trolleys' AND indexname = 'idx_trolleys_rf_id'`).Scan(&ddl)
+	default:
+		db.Raw(`SELECT COALESCE(sql, '') FROM sqlite_master
+		          WHERE type = 'index' AND name = 'idx_trolleys_rf_id'`).Scan(&ddl)
+	}
+	if strings.Contains(strings.ToUpper(ddl), "WHERE") {
+		return nil // 已是部分索引
+	}
+	if ddl != "" {
+		logger.L.Warnw("trolleys.rf_id 唯一索引未排除空值，正在重建")
+		if err := db.Exec(`DROP INDEX IF EXISTS idx_trolleys_rf_id`).Error; err != nil {
+			logger.L.Errorw("删除旧 idx_trolleys_rf_id 失败", "error", err)
+			return nil
+		}
+	}
+	if err := db.Exec(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_trolleys_rf_id ON trolleys (rf_id) WHERE rf_id <> ''`,
+	).Error; err != nil {
+		logger.L.Errorw("重建 idx_trolleys_rf_id 失败", "error", err)
+		return nil
+	}
+	return nil
 }
 
 // EnsureIntegrationIndexes 为对外增量 API 补复合索引。

@@ -1,0 +1,391 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"github.com/igh-platform/igh-platform/internal/server/model"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+func opTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.Close() })
+
+	if err := db.AutoMigrate(
+		&model.Lot{}, &model.Bobbin{}, &model.WeighingRule{},
+		&model.ProductionLine{}, &model.Doffing{}, &model.Trolley{},
+		&model.Pallet{}, &model.Warehouse{}, &model.WarehouseSlot{},
+		&model.EdgeOp{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return db
+}
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return b
+}
+
+func TestProcessBatch_SortingApplied(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", LotID: lot.ID, Rev: 0})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey:     "edge-1|sorting.set|B1|0",
+		EventType: "sorting.set",
+		BizKey:    "B1",
+		BizRev:    0,
+		Payload:   mustJSON(t, map[string]any{"bobbin_code": "B1", "grade": "AA", "defect_code": "D1"}),
+	}})
+	if len(res) != 1 || res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res)
+	}
+
+	var b model.Bobbin
+	db.First(&b, 1)
+	if b.SortingGrade != "AA" || b.DefectCode != "D1" || b.Rev != 1 || b.FinalGrade != "AA" {
+		t.Fatalf("bobbin = %+v", b)
+	}
+	if got := res[0].Result["rev"]; got != float64(1) && got != int64(1) {
+		t.Fatalf("result rev = %v", got)
+	}
+}
+
+// 重复 op_key 必须回放同一结果且不再产生副作用。
+func TestProcessBatch_DuplicateReplay(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", Rev: 0})
+	svc := NewEdgeOpService(db)
+	in := []OpsInput{{
+		OpKey: "edge-1|sorting.set|B1|0", EventType: "sorting.set", BizKey: "B1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{"bobbin_code": "B1", "grade": "AA"}),
+	}}
+
+	first := svc.ProcessBatch("edge-1", in)
+	if first[0].Status != OpApplied {
+		t.Fatalf("first = %+v", first)
+	}
+
+	// 篡改业务行，若第二次仍有副作用就会被改回来。
+	db.Model(&model.Bobbin{}).Where("id = 1").Update("sorting_grade", "TAMPERED")
+
+	second := svc.ProcessBatch("edge-1", in)
+	if second[0].Status != OpApplied {
+		t.Fatalf("second = %+v", second)
+	}
+	var b model.Bobbin
+	db.First(&b, 1)
+	if b.SortingGrade != "TAMPERED" {
+		t.Fatalf("重复 op 产生了二次副作用，sorting_grade = %q", b.SortingGrade)
+	}
+
+	var count int64
+	db.Model(&model.EdgeOp{}).Count(&count)
+	if count != 1 {
+		t.Fatalf("edge_ops 行数 = %d, want 1", count)
+	}
+}
+
+// base_rev 落后于中心版本时返回 superseded，且目标行字节不变。
+func TestProcessBatch_Superseded(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", SortingGrade: "AAA", Rev: 5})
+	svc := NewEdgeOpService(db)
+
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|sorting.set|B1|3", EventType: "sorting.set", BizKey: "B1", BizRev: 3,
+		Payload: mustJSON(t, map[string]any{"bobbin_code": "B1", "grade": "A"}),
+	}})
+	if res[0].Status != OpSuperseded {
+		t.Fatalf("status = %q, want superseded", res[0].Status)
+	}
+	var b model.Bobbin
+	db.First(&b, 1)
+	if b.SortingGrade != "AAA" || b.Rev != 5 {
+		t.Fatalf("superseded 不应改目标行: %+v", b)
+	}
+}
+
+// 白名单外的字段（如 status / lot_id）不得被 payload 改写。
+func TestProcessBatch_WhitelistOnly(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", Status: "in_process", LotID: 7, Rev: 0})
+	svc := NewEdgeOpService(db)
+
+	svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|sorting.set|B1|0", EventType: "sorting.set", BizKey: "B1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"bobbin_code": "B1", "grade": "AA",
+			"status": "finished", "lot_id": 999, "code": "HACKED",
+		}),
+	}})
+	var b model.Bobbin
+	db.First(&b, 1)
+	if b.Status != "in_process" || b.LotID != 7 || b.Code != "B1" {
+		t.Fatalf("白名单外字段被改写: %+v", b)
+	}
+}
+
+// 未知业务键返回 retryable，且不建行、不留 edge_ops。
+func TestProcessBatch_UnknownBobbinRetryable(t *testing.T) {
+	db := opTestDB(t)
+	svc := NewEdgeOpService(db)
+
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|sorting.set|NOPE|0", EventType: "sorting.set", BizKey: "NOPE", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{"bobbin_code": "NOPE", "grade": "AA"}),
+	}})
+	if res[0].Status != OpRetryable || !res[0].Retryable {
+		t.Fatalf("results = %+v", res)
+	}
+	var bobCount, opCount int64
+	db.Model(&model.Bobbin{}).Count(&bobCount)
+	db.Model(&model.EdgeOp{}).Count(&opCount)
+	if bobCount != 0 || opCount != 0 {
+		t.Fatalf("不应建行: bobbin=%d edge_op=%d", bobCount, opCount)
+	}
+}
+
+func TestProcessBatch_Weighing(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", LotID: lot.ID, SortingGrade: "AAA", Rev: 0})
+	db.Create(&model.WeighingRule{LotID: &lot.ID, GradeCode: "AAA", MinWeight: 3.15, MaxWeight: 3.25})
+	db.Create(&model.WeighingRule{LotID: &lot.ID, GradeCode: "AA", MinWeight: 3.10, MaxWeight: 3.30})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|weighing.set|B1|0", EventType: "weighing.set", BizKey: "B1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{"bobbin_code": "B1", "weight": 3.20}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res)
+	}
+	var b model.Bobbin
+	db.First(&b, 1)
+	if b.Weight == nil || *b.Weight != 3.20 || b.WeightGrade != "AAA" || b.FinalGrade != "AAA" {
+		t.Fatalf("bobbin = %+v weight_grade=%s final=%s", b, b.WeightGrade, b.FinalGrade)
+	}
+	if b.Rev != 1 {
+		t.Fatalf("rev = %d, want 1", b.Rev)
+	}
+}
+
+func TestProcessBatch_WarehouseInOut(t *testing.T) {
+	db := opTestDB(t)
+	wh := model.Warehouse{Code: "WH1", Name: "一号库", Rows: 1, Cols: 1, Layers: 1}
+	db.Create(&wh)
+	db.Create(&model.WarehouseSlot{WarehouseID: wh.ID, RowNo: 1, ColNo: 1, LayerNo: 1, Status: "empty"})
+	db.Create(&model.Pallet{Code: "P1", Status: "created"})
+
+	svc := NewEdgeOpService(db)
+	in := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|warehouse.in|warehouse:WH1:1-1-1|0", EventType: "warehouse.in",
+		BizKey: "warehouse:WH1:1-1-1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"warehouse_code": "WH1", "row": 1, "col": 1, "layer": 1,
+			"occupant_type": "pallet", "occupant_code": "P1",
+		}),
+	}})
+	if in[0].Status != OpApplied {
+		t.Fatalf("inbound = %+v", in[0])
+	}
+	var slot model.WarehouseSlot
+	db.Where("warehouse_id = ?", wh.ID).First(&slot)
+	if slot.Status != "occupied" || slot.OccupantCode != "P1" || slot.OccupantID == nil || slot.Rev != 1 {
+		t.Fatalf("slot after inbound = %+v", slot)
+	}
+
+	out := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|warehouse.out|warehouse:WH1:1-1-1|1", EventType: "warehouse.out",
+		BizKey: "warehouse:WH1:1-1-1", BizRev: 1,
+		Payload: mustJSON(t, map[string]any{"warehouse_code": "WH1", "row": 1, "col": 1, "layer": 1}),
+	}})
+	if out[0].Status != OpApplied {
+		t.Fatalf("outbound = %+v", out[0])
+	}
+	db.First(&slot, slot.ID)
+	if slot.Status != "empty" || slot.OccupantCode != "" || slot.Rev != 2 {
+		t.Fatalf("slot after outbound = %+v", slot)
+	}
+}
+
+// 库位状态冲突（已被占用）判 conflict，不再重复入库。
+func TestProcessBatch_WarehouseConflict(t *testing.T) {
+	db := opTestDB(t)
+	wh := model.Warehouse{Code: "WH1", Rows: 1, Cols: 1, Layers: 1}
+	db.Create(&wh)
+	db.Create(&model.WarehouseSlot{WarehouseID: wh.ID, RowNo: 1, ColNo: 1, LayerNo: 1, Status: "occupied", Rev: 0})
+	db.Create(&model.Pallet{Code: "P1", Status: "created"})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|warehouse.in|warehouse:WH1:1-1-1|0", EventType: "warehouse.in",
+		BizKey: "warehouse:WH1:1-1-1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"warehouse_code": "WH1", "row": 1, "col": 1, "layer": 1,
+			"occupant_type": "pallet", "occupant_code": "P1",
+		}),
+	}})
+	if res[0].Status != OpConflict {
+		t.Fatalf("status = %q, want conflict (%+v)", res[0].Status, res[0])
+	}
+	var op model.EdgeOp
+	db.First(&op)
+	if op.Status != OpConflict {
+		t.Fatalf("edge_ops status = %q", op.Status)
+	}
+}
+
+// 装车：中心按落筒自然键解析后新建料车，并把丝饼位置改为 trolley。
+func TestProcessBatch_TrolleyLoad(t *testing.T) {
+	db := opTestDB(t)
+	line := model.ProductionLine{Code: "L01", StationType: "winding", Status: "running"}
+	db.Create(&line)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	end := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	df := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 5, LotID: lot.ID, EndTime: &end, BobbinCount: 1}
+	db.Create(&df)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", DoffingID: df.ID, LotID: lot.ID, CurrentPosition: "winder", PlaceInWinder: 1})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|trolley.load|trolley:7|123", EventType: "trolley.load",
+		BizKey: "trolley:7", BizRev: 123,
+		Payload: mustJSON(t, map[string]any{
+			"number": 7, "rfid": "R7", "lot_code": "LOT1", "line_code": "L01",
+			"doffings": []map[string]any{
+				{"winder_name": "L01/W3/left", "doff_no": 5, "end_time": end.Format(time.RFC3339)},
+			},
+		}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res[0])
+	}
+	var tr model.Trolley
+	if err := db.Where("number = ?", 7).First(&tr).Error; err != nil {
+		t.Fatalf("trolley not created: %v", err)
+	}
+	var b model.Bobbin
+	db.First(&b, 1)
+	if b.CurrentPosition != "trolley" {
+		t.Fatalf("bobbin position = %q, want trolley", b.CurrentPosition)
+	}
+}
+
+// 料车已存在属于状态冲突（trolleys 只允许新建）。
+func TestProcessBatch_TrolleyConflict(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Trolley{Number: 7, RFID: "R7", Status: "loaded"})
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|trolley.load|trolley:7|123", EventType: "trolley.load",
+		BizKey: "trolley:7", BizRev: 123,
+		Payload: mustJSON(t, map[string]any{
+			"number": 7, "rfid": "R7", "line_code": "L01",
+			"doffings": []map[string]any{{"winder_name": "x", "doff_no": 1, "end_time": time.Now().Format(time.RFC3339)}},
+		}),
+	}})
+	if res[0].Status != OpConflict {
+		t.Fatalf("status = %q, want conflict", res[0].Status)
+	}
+}
+
+// 不同车号但同一 RFID 也必须判冲突：判重 SQL 必须打到真实列名 rf_id。
+//
+// 旧实现写成 "rfid = ?"，而列名是 rf_id。SQLite 上该查询报错却不影响
+// 后续语句（错误被忽略），于是判重静默失效、同一张卡被装到两辆车上；
+// PostgreSQL 上更直接：语句报错即中止事务。
+func TestProcessBatch_TrolleyConflictByRFID(t *testing.T) {
+	db := opTestDB(t)
+	line := model.ProductionLine{Code: "L01", StationType: "winding", Status: "running"}
+	db.Create(&line)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	end := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	df := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 5, LotID: lot.ID, EndTime: &end, BobbinCount: 1}
+	db.Create(&df)
+	// 已有一辆 7 号车挂着 RFID R7
+	db.Create(&model.Trolley{Number: 7, RFID: "R7", Status: "loaded"})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|trolley.load|trolley:8|124", EventType: "trolley.load",
+		BizKey: "trolley:8", BizRev: 124,
+		Payload: mustJSON(t, map[string]any{
+			// 车号不同，但 RFID 与既有车相同
+			"number": 8, "rfid": "R7", "lot_code": "LOT1", "line_code": "L01",
+			"doffings": []map[string]any{
+				{"winder_name": "L01/W3/left", "doff_no": 5, "end_time": end.Format(time.RFC3339)},
+			},
+		}),
+	}})
+	if res[0].Status != OpConflict {
+		t.Fatalf("同 RFID 不同车号应判冲突，实际 status = %q result=%v", res[0].Status, res[0].Result)
+	}
+
+	var cnt int64
+	db.Model(&model.Trolley{}).Where("number = ?", 8).Count(&cnt)
+	if cnt != 0 {
+		t.Fatalf("冲突时不得建车，实际建了 %d 辆", cnt)
+	}
+}
+
+// 多辆无 RFID 的车必须共存：唯一索引不能把空串当成重复值。
+//
+// 模型里 RFID 是唯一索引且非空默认空串。现场多数车没有 RFID，
+// 旧索引会让第二辆空卡车上报 23505（PostgreSQL）/ UNIQUE failed（SQLite）。
+func TestProcessBatch_TrolleyNoRFIDAllowsMultiple(t *testing.T) {
+	db := opTestDB(t)
+	line := model.ProductionLine{Code: "L01", StationType: "winding", Status: "running"}
+	db.Create(&line)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	end := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	df := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 5, LotID: lot.ID, EndTime: &end, BobbinCount: 1}
+	db.Create(&df)
+	// 种子里已有一辆空卡油车
+	db.Create(&model.Trolley{Number: 101, Status: "loaded"})
+
+	svc := NewEdgeOpService(db)
+	for i, num := range []int{201, 202} {
+		res := svc.ProcessBatch("edge-1", []OpsInput{{
+			OpKey:     fmt.Sprintf("edge-1|trolley.load|trolley:%d|%d", num, 200+i),
+			EventType: "trolley.load",
+			BizKey:    fmt.Sprintf("trolley:%d", num),
+			BizRev:    int64(200 + i),
+			Payload: mustJSON(t, map[string]any{
+				"number": num, "rfid": "", "lot_code": "LOT1", "line_code": "L01",
+				"doffings": []map[string]any{
+					{"winder_name": "L01/W3/left", "doff_no": 5, "end_time": end.Format(time.RFC3339)},
+				},
+			}),
+		}})
+		if res[0].Status != OpApplied {
+			t.Fatalf("第 %d 辆空卡油车应成功，status=%q err=%s", num, res[0].Status, res[0].Error)
+		}
+	}
+}

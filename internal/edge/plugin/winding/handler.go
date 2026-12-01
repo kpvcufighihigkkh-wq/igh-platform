@@ -1,18 +1,22 @@
 package winding
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
 	"gorm.io/gorm"
 )
 
 type handler struct {
-	db *gorm.DB
+	db     *gorm.DB
+	edgeID string
 }
 
 func (h *handler) listLots(c *gin.Context) {
@@ -208,21 +212,131 @@ func (h *handler) loadTrolley(c *gin.Context) {
 		return
 	}
 
-	trolley := model.Trolley{
-		Number:      req.Number,
-		RFID:        req.RFID,
-		LotID:       &req.LotID,
-		DoffingIDs:  req.DoffingIDs,
-		LoadingTime: time.Now(),
-		LineID:      req.LineID,
-		Status:      "loaded",
-		CreatedAt:   time.Now(),
-	}
-	if err := h.db.Create(&trolley).Error; err != nil {
+	now := time.Now()
+	var trolley model.Trolley
+	// 本地建车 + outbox 入队同一事务：现场看到的"已装车"必须和中心
+	// 收到的装车事实一致，不能一半成一半不成。
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		trolley = model.Trolley{
+			Number:      req.Number,
+			RFID:        req.RFID,
+			LotID:       &req.LotID,
+			DoffingIDs:  req.DoffingIDs,
+			LoadingTime: now,
+			LineID:      req.LineID,
+			Status:      "loaded",
+			CreatedAt:   now,
+		}
+		if err := tx.Create(&trolley).Error; err != nil {
+			return err
+		}
+
+		ids, err := parseDoffingIDs(req.DoffingIDs)
+		if err != nil {
+			return err
+		}
+		opDoffings := make([]map[string]any, 0, len(ids))
+		var lineID, lotID int64
+		for _, id := range ids {
+			var d model.Doffing
+			if err := tx.First(&d, id).Error; err != nil {
+				return err
+			}
+			// 跨域不能用本地自增 id：中心按 (line, winder, doff_no, end_time)
+			// 自然键解析。缺 end_time 就无法唯一定位，宁可报错不猜。
+			if d.EndTime == nil {
+				return fmt.Errorf("落筒 %d 缺少完成时间，无法上行", d.ID)
+			}
+			opDoffings = append(opDoffings, map[string]any{
+				"winder_name": d.WinderName,
+				"doff_no":     d.DoffNo,
+				"end_time":    d.EndTime.Format(time.RFC3339),
+			})
+			if lineID == 0 {
+				lineID = d.LineID
+			}
+			if lotID == 0 {
+				lotID = d.LotID
+			}
+		}
+
+		lineCode, err := localLineCode(tx, req.LineID, lineID)
+		if err != nil {
+			return err
+		}
+		lotCode, err := localLotCode(tx, req.LotID, lotID)
+		if err != nil {
+			return err
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventTrolleyLoad,
+			fmt.Sprintf("trolley:%d", req.Number), now.UnixNano(), map[string]any{
+				"number":      req.Number,
+				"rfid":        req.RFID,
+				"lot_code":    lotCode,
+				"line_code":   lineCode,
+				"doffings":    opDoffings,
+				"occurred_at": now.Format(time.RFC3339),
+			})
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0, Data: trolley})
+}
+
+// parseDoffingIDs 解析前端传来的逗号分隔落筒 id。
+func parseDoffingIDs(raw string) ([]int64, error) {
+	parts := strings.Split(raw, ",")
+	ids := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(p, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("非法落筒 id: %s", p)
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("doffing_ids 为空")
+	}
+	return ids, nil
+}
+
+// localLineCode 解析产线编码：优先请求里的 line_id，回退到落筒所属产线。
+func localLineCode(tx *gorm.DB, reqLineID *int64, doffingLineID int64) (string, error) {
+	id := doffingLineID
+	if reqLineID != nil && *reqLineID > 0 {
+		id = *reqLineID
+	}
+	if id <= 0 {
+		return "", fmt.Errorf("无法确定产线，装车结果不上行")
+	}
+	var line model.ProductionLine
+	if err := tx.Select("code").First(&line, id).Error; err != nil {
+		return "", fmt.Errorf("查询产线编码失败（line_id=%d）: %w", id, err)
+	}
+	return line.Code, nil
+}
+
+// localLotCode 解析批号：优先请求里的 lot_id，回退到落筒所属批次。
+func localLotCode(tx *gorm.DB, reqLotID, doffingLotID int64) (string, error) {
+	id := doffingLotID
+	if reqLotID > 0 {
+		id = reqLotID
+	}
+	if id <= 0 {
+		return "", fmt.Errorf("无法确定批次，装车结果不上行")
+	}
+	var lot model.Lot
+	if err := tx.Select("code").First(&lot, id).Error; err != nil {
+		return "", fmt.Errorf("查询批号失败（lot_id=%d）: %w", id, err)
+	}
+	return lot.Code, nil
 }
 
 func (h *handler) dailyOutput(c *gin.Context) {

@@ -108,8 +108,8 @@
         <n-form-item label="类型">
           <n-select v-model:value="inbound.occupant_type" :options="occupantOpts" />
         </n-form-item>
-        <n-form-item label="对象ID">
-          <n-input-number v-model:value="inbound.occupant_id" :min="1" placeholder="栈板/料车 ID" style="width:100%" />
+        <n-form-item label="对象编码">
+          <n-input v-model:value="inbound.occupant_code" placeholder="栈板编码 / 料车号" style="width:100%" />
         </n-form-item>
         <n-form-item label="批次ID">
           <n-input-number v-model:value="inbound.lot_id" :min="1" placeholder="选填" style="width:100%" />
@@ -191,7 +191,7 @@ const occupiedSlots = computed(() =>
 const occupiedCols = [
   { title: '位置', key: 'pos', width: 90, render: (r: any) => `${r.row_no}-${r.col_no}-${r.layer_no}` },
   { title: '类型', key: 'occupant_type', width: 70, render: (r: any) => occupantLabel(r.occupant_type) },
-  { title: '对象', key: 'occupant_id', width: 80, render: (r: any) => r.occupant_id ? `#${r.occupant_id}` : '—' },
+  { title: '对象', key: 'occupant_code', width: 120, render: (r: any) => r.occupant_code || (r.occupant_id ? `#${r.occupant_id}` : '—') },
   { title: '批次', key: 'lot_id', render: (r: any) => lotLabel(r.lot_id) },
   { title: '最近变动', key: 'updated_at', width: 160, render: (r: any) => formatTime(r.updated_at) },
 ]
@@ -249,8 +249,8 @@ async function loadMovements(id: number, force = false) {
 const selected = ref<any>(null)
 const showInbound = ref(false)
 const busy = ref(false)
-const inbound = ref<{ occupant_type: string; occupant_id: number | null; lot_id: number | null }>({
-  occupant_type: 'pallet', occupant_id: null, lot_id: null,
+const inbound = ref<{ occupant_type: string; occupant_code: string; lot_id: number | null }>({
+  occupant_type: 'pallet', occupant_code: '', lot_id: null,
 })
 const occupantOpts = [
   { label: '栈板', value: 'pallet' },
@@ -268,8 +268,8 @@ function onSlotClick(slot: any) {
 
 async function doInbound() {
   if (!selected.value || !warehouse.value) return
-  if (!inbound.value.occupant_id) {
-    message.warning('请填写对象 ID')
+  if (!inbound.value.occupant_code) {
+    message.warning('请填写对象编码')
     return
   }
   busy.value = true
@@ -279,12 +279,12 @@ async function doInbound() {
       col: selected.value.col_no,
       layer: selected.value.layer_no,
       occupant_type: inbound.value.occupant_type,
-      occupant_id: inbound.value.occupant_id,
+      occupant_code: inbound.value.occupant_code,
       lot_id: inbound.value.lot_id || undefined,
     })
     message.success('已入库')
     showInbound.value = false
-    inbound.value.occupant_id = null
+    inbound.value.occupant_code = ''
     inbound.value.lot_id = null
     selected.value = null
     await loadSlots(warehouse.value.id)

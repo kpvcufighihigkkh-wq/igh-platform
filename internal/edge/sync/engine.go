@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/igh-platform/igh-platform/internal/edge/handler"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/edge/plugin"
 	"github.com/igh-platform/igh-platform/internal/edge/queue"
 	"github.com/igh-platform/igh-platform/internal/shared/config"
@@ -27,9 +28,12 @@ type UpdateNotifier interface {
 }
 
 type Engine struct {
-	transport       *handler.Transport
-	outbound        *Outbound
-	inbound         *Inbound
+	transport *handler.Transport
+	outbound  *Outbound
+	inbound   *Inbound
+	// outbox 是手工业务操作上行通道（判级/称重/装车/仓库），
+	// 与 PLC 事件队列并行、互不复用。
+	outbox          *outbox.Flusher
 	queue           *queue.Queue
 	cfg             config.EdgeSection
 	plugin          plugin.StationPlugin
@@ -55,6 +59,7 @@ func NewEngine(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, vers
 		transport:       transport,
 		outbound:        outbound,
 		inbound:         inbound,
+		outbox:          outbox.NewFlusher(db, transport, cfg.Edge.ID),
 		queue:           q,
 		cfg:             cfg.Edge,
 		plugin:          p,
@@ -64,12 +69,15 @@ func NewEngine(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, vers
 	}
 }
 
-func (e *Engine) SetConfigApplier(ca ConfigApplier)     { e.configApplier = ca }
-func (e *Engine) SetUpdateNotifier(un UpdateNotifier)    { e.updateNotifier = un }
+func (e *Engine) SetConfigApplier(ca ConfigApplier)            { e.configApplier = ca }
+func (e *Engine) SetUpdateNotifier(un UpdateNotifier)          { e.updateNotifier = un }
 func (e *Engine) RegisterCommand(typ string, h CommandHandler) { e.builtinHandlers[typ] = h }
 
 func (e *Engine) Queue() *queue.Queue { return e.queue }
 func (e *Engine) Online() bool        { return e.online }
+
+// Outbox 暴露手工操作上行通道，供 /edge/outbox/status 查询积压。
+func (e *Engine) Outbox() *outbox.Flusher { return e.outbox }
 
 func (e *Engine) Stats() map[string]any {
 	s := map[string]any{
@@ -112,6 +120,13 @@ func (e *Engine) Start() {
 			e.doHeartbeat()
 			flushed := e.outbound.Flush()
 			e.uploadCount += int64(flushed)
+			// 手工操作上行随心跳周期补传：断网时留在 edge_outbox，
+			// 恢复后由 Flush 按指数退避自然追上。
+			if e.outbox != nil {
+				if _, err := e.outbox.Flush(); err != nil {
+					logger.L.Warnw("outbox flush failed", "error", err)
+				}
+			}
 		case <-syncTicker.C:
 			if e.online {
 				e.inbound.Pull()

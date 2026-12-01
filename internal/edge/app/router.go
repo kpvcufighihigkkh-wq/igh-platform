@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	edgeconfig "github.com/igh-platform/igh-platform/internal/edge/config"
 	"github.com/igh-platform/igh-platform/internal/edge/ha"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/edge/plc"
 	"github.com/igh-platform/igh-platform/internal/edge/plugin"
 	"github.com/igh-platform/igh-platform/internal/edge/printer"
@@ -72,6 +73,10 @@ func newRouter(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, sync
 			},
 		})
 	})
+
+	// 手工操作上行积压：积压时 pending>0，dead 行带 last_error，
+	// 现场据此判断是否需要人工核对，而不是只看 PLC 事件队列深度。
+	v1.GET("/edge/outbox/status", outboxStatusHandler(syncEngine.Outbox()))
 
 	// PLC endpoints
 	v1.GET("/edge/plc/status", func(c *gin.Context) {
@@ -194,12 +199,12 @@ func newRouter(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, sync
 		c.JSON(http.StatusOK, types.Response{
 			Code: 0,
 			Data: gin.H{
-				"edge_id": cfg.Edge.ID,
-				"type":    cfg.Edge.Type,
-				"plc":     plcMgr.Status(),
-				"ha":      haMgr.Status(),
+				"edge_id":  cfg.Edge.ID,
+				"type":     cfg.Edge.Type,
+				"plc":      plcMgr.Status(),
+				"ha":       haMgr.Status(),
 				"printers": prt.Status(),
-				"sync":    syncEngine.Stats(),
+				"sync":     syncEngine.Stats(),
 				"system": gin.H{
 					"go_version":    runtime.Version(),
 					"os":            runtime.GOOS,
@@ -284,4 +289,23 @@ func newRouter(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, sync
 	serveEmbeddedUI(r, cfg.Edge.Type)
 
 	return r
+}
+
+// outboxStatusHandler 返回手工操作上行积压概览。
+//
+// 单独成函数是为了能直接测：边端没有登录体系，
+// 只要路由挂上、数据对，现场就能看到"还有多少没传上去、哪些需要人工核对"。
+func outboxStatusHandler(f *outbox.Flusher) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if f == nil {
+			c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{"pending": 0, "dead": 0}})
+			return
+		}
+		st, err := f.Status()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, types.Response{Code: 0, Data: st})
+	}
 }

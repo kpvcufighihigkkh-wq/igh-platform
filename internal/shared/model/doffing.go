@@ -52,4 +52,14 @@ type Bobbin struct {
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
 	CompletedAt      *time.Time `json:"completed_at,omitempty"`
+
+	// Rev 是"事实列基础版本"，用于边端手工操作上行与下行拉取之间的裁决。
+	//
+	// 为什么需要它：边端手工判级/称重后，中心尚未收到上行；此时若执行一次
+	// 全量拉取，中心那份旧数据会把现场刚做的结果覆盖掉（见 Inbound 的
+	// upsert "UpdateAll"）。有了 rev，下行只在中心版本不落后于本地时才覆盖。
+	//
+	// 语义：每次该行的事实列被边端事务写入（或中心应用一次 op）都 +1。
+	// 默认 0 兼容历史数据；历史行为在没有新 op 时与原来等价。
+	Rev int64 `gorm:"not null;default:0" json:"rev"`
 }

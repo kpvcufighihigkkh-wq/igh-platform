@@ -1,11 +1,15 @@
 package sorting
 
 import (
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
+	"github.com/igh-platform/igh-platform/internal/shared/logger"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
 	"gorm.io/gorm"
@@ -16,7 +20,8 @@ var gradeRank = map[string]int{
 }
 
 type handler struct {
-	db *gorm.DB
+	db     *gorm.DB
+	edgeID string
 }
 
 func (h *handler) listBobbins(c *gin.Context) {
@@ -121,42 +126,87 @@ func (h *handler) setSorting(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: err.Error()})
 		return
 	}
-
-	// 按编码定位丝锭：扫码流程只有编码可用。
-	bobbinID := req.BobbinID
-	if bobbinID <= 0 && req.BobbinCode != "" {
-		var b model.Bobbin
-		if err := h.db.Select("id").Where("code = ?", req.BobbinCode).First(&b).Error; err != nil {
-			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "bobbin not found"})
-			return
-		}
-		bobbinID = b.ID
-	}
-	if bobbinID <= 0 {
+	if req.BobbinID <= 0 && req.BobbinCode == "" {
 		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "缺少 bobbin_id 或 bobbin_code"})
 		return
 	}
 
-	updates := map[string]any{
-		"sorting_grade":    req.Grade,
-		"current_position": "sorting",
-	}
-	if req.DefectCode != "" {
-		updates["defect_code"] = req.DefectCode
-	}
+	occurred := time.Now()
+	var bobbinID, newRev int64
+	var finalGrade, code string
 
-	if err := h.db.Model(&model.Bobbin{}).Where("id = ?", bobbinID).Updates(updates).Error; err != nil {
+	// 本地写入与 outbox 入队同一事务：要么都成，要么都不成。
+	// 否则会出现"本地判级了、中心永远不知道"的静默不一致。
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var b model.Bobbin
+		var err error
+		if req.BobbinCode != "" {
+			err = tx.Where("code = ?", req.BobbinCode).First(&b).Error
+		} else {
+			err = tx.First(&b, req.BobbinID).Error
+		}
+		if err != nil {
+			return err
+		}
+
+		updates := map[string]any{
+			"sorting_grade":    req.Grade,
+			"current_position": "sorting",
+			"rev":              b.Rev + 1,
+		}
+		if req.DefectCode != "" {
+			updates["defect_code"] = req.DefectCode
+		}
+		if err := tx.Model(&model.Bobbin{}).Where("id = ?", b.ID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if err := h.computeFinalGradeTx(tx, b.ID); err != nil {
+			return err
+		}
+
+		bobbinID, newRev = b.ID, b.Rev+1
+		var after model.Bobbin
+		tx.Select("final_grade").First(&after, b.ID)
+		finalGrade = after.FinalGrade
+
+		code = req.BobbinCode
+		if code == "" {
+			code = b.Code
+		}
+		if code == "" {
+			// 历史数据没有编码：跨域无法解析，宁可不入队也不发一条中心必然
+			// 拒绝的记录（20 次后转 dead 只会制造噪音）。
+			logger.L.Warnw("sorting: 丝锭缺少编码，判级结果不上行", "bobbin_id", b.ID)
+			return nil
+		}
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventSortingSet, code, b.Rev, map[string]any{
+			"bobbin_code": code,
+			"grade":       req.Grade,
+			"defect_code": req.DefectCode,
+			"occurred_at": occurred.Format(time.RFC3339),
+		})
+	})
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "bobbin not found"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
 
-	h.computeFinalGrade(bobbinID)
-	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{"bobbin_id": bobbinID}})
+	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{
+		"bobbin_id":   bobbinID,
+		"rev":         newRev,
+		"final_grade": finalGrade,
+	}})
 }
 
 type weighingReq struct {
-	BobbinID int64   `json:"bobbin_id" binding:"required"`
-	Weight   float64 `json:"weight" binding:"required"`
+	// BobbinID 与 BobbinCode 二选一，与判级一致：扫码枪只给编码。
+	BobbinID   int64   `json:"bobbin_id"`
+	BobbinCode string  `json:"bobbin_code"`
+	Weight     float64 `json:"weight" binding:"required"`
 }
 
 func (h *handler) setWeighing(c *gin.Context) {
@@ -165,29 +215,73 @@ func (h *handler) setWeighing(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: err.Error()})
 		return
 	}
-
-	var bobbin model.Bobbin
-	if err := h.db.First(&bobbin, req.BobbinID).Error; err != nil {
-		c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "bobbin not found"})
+	if req.BobbinID <= 0 && req.BobbinCode == "" {
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "缺少 bobbin_id 或 bobbin_code"})
 		return
 	}
 
-	weightGrade := h.evaluateWeightGrade(bobbin.LotID, req.Weight)
+	occurred := time.Now()
+	var newRev int64
+	var finalGrade, weightGrade, code string
+
 	// 称重结果写失败必须报错：返回 200 会让现场以为这一锭已经记了重量，
-	// 实际没有，最终等级会按空重量算出来。
-	if err := h.db.Model(&model.Bobbin{}).Where("id = ?", req.BobbinID).Updates(map[string]any{
-		"weight":       req.Weight,
-		"weight_grade": weightGrade,
-	}).Error; err != nil {
+	// 实际没有，最终等级会按空重量算出来。outbox 同样与写入同事务。
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var b model.Bobbin
+		var err error
+		if req.BobbinCode != "" {
+			err = tx.Where("code = ?", req.BobbinCode).First(&b).Error
+		} else {
+			err = tx.First(&b, req.BobbinID).Error
+		}
+		if err != nil {
+			return err
+		}
+
+		weightGrade = h.evaluateWeightGradeTx(tx, b.LotID, req.Weight)
+		newRev = b.Rev + 1
+		if err := tx.Model(&model.Bobbin{}).Where("id = ?", b.ID).Updates(map[string]any{
+			"weight":       req.Weight,
+			"weight_grade": weightGrade,
+			"rev":          newRev,
+		}).Error; err != nil {
+			return err
+		}
+		if err := h.computeFinalGradeTx(tx, b.ID); err != nil {
+			return err
+		}
+		var after model.Bobbin
+		tx.Select("final_grade").First(&after, b.ID)
+		finalGrade = after.FinalGrade
+
+		code = req.BobbinCode
+		if code == "" {
+			code = b.Code
+		}
+		if code == "" {
+			logger.L.Warnw("sorting: 丝锭缺少编码，称重结果不上行", "bobbin_id", b.ID)
+			return nil
+		}
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventWeighingSet, code, b.Rev, map[string]any{
+			"bobbin_code": code,
+			"weight":      req.Weight,
+			"occurred_at": occurred.Format(time.RFC3339),
+		})
+	})
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "bobbin not found"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
 
-	if err := h.computeFinalGrade(req.BobbinID); err != nil {
-		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
-		return
-	}
-	c.JSON(http.StatusOK, types.Response{Code: 0})
+	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{
+		"rev":          newRev,
+		"weight_grade": weightGrade,
+		"final_grade":  finalGrade,
+	}})
 }
 
 func (h *handler) gradeDistribution(c *gin.Context) {
@@ -244,8 +338,13 @@ func (h *handler) listTrolleys(c *gin.Context) {
 // 两个"无需计算"的情况（丝饼不存在、尚未分拣）返回 nil：
 // 那是业务上的空操作，不是失败。
 func (h *handler) computeFinalGrade(bobbinID int64) error {
+	return h.computeFinalGradeTx(h.db, bobbinID)
+}
+
+// computeFinalGradeTx 允许在业务事务内重算，保证等级与事实列同一事务可见。
+func (h *handler) computeFinalGradeTx(tx *gorm.DB, bobbinID int64) error {
 	var bobbin model.Bobbin
-	if err := h.db.First(&bobbin, bobbinID).Error; err != nil {
+	if err := tx.First(&bobbin, bobbinID).Error; err != nil {
 		return err
 	}
 	if bobbin.SortingGrade == "" {
@@ -262,7 +361,7 @@ func (h *handler) computeFinalGrade(bobbinID int64) error {
 		}
 	}
 
-	return h.db.Model(&model.Bobbin{}).Where("id = ?", bobbinID).
+	return tx.Model(&model.Bobbin{}).Where("id = ?", bobbinID).
 		Update("final_grade", worst).Error
 }
 
@@ -274,10 +373,15 @@ func (h *handler) computeFinalGrade(bobbinID int64) error {
 // 批次规则优先，无批次规则时回退全局规则（lot_id IS NULL）。
 // 旧实现方向相反：重量越出区间才取该规则等级，3.35kg 会被 AAA 规则误判。
 func (h *handler) evaluateWeightGrade(lotID int64, weight float64) string {
+	return h.evaluateWeightGradeTx(h.db, lotID, weight)
+}
+
+// evaluateWeightGradeTx 允许在业务事务内定等，避免读到事务外的旧规则。
+func (h *handler) evaluateWeightGradeTx(tx *gorm.DB, lotID int64, weight float64) string {
 	var rules []model.WeighingRule
-	if err := h.db.Where("lot_id = ?", lotID).Find(&rules).Error; err != nil || len(rules) == 0 {
+	if err := tx.Where("lot_id = ?", lotID).Find(&rules).Error; err != nil || len(rules) == 0 {
 		var global []model.WeighingRule
-		if err := h.db.Where("lot_id IS NULL").Find(&global).Error; err != nil {
+		if err := tx.Where("lot_id IS NULL").Find(&global).Error; err != nil {
 			return "pass"
 		}
 		rules = global

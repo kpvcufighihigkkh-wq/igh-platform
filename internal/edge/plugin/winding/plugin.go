@@ -79,6 +79,9 @@ func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
 	}
 
 	h := &handler{db: db}
+	if p.cfg != nil {
+		h.edgeID = p.cfg.Edge.ID
+	}
 
 	rg.GET("/lots", h.listLots)
 	rg.GET("/lots/:id", h.getLot)

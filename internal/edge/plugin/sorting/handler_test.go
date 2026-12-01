@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/shared/logger"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"gorm.io/gorm"
@@ -28,7 +29,7 @@ func testDB(t *testing.T) *gorm.DB {
 		t.Fatal(err)
 	}
 	db.AutoMigrate(&model.Bobbin{}, &model.Grade{}, &model.Defect{}, &model.WeighingRule{},
-		&model.Lot{}, &model.Trolley{})
+		&model.Lot{}, &model.Trolley{}, &outbox.Op{})
 	t.Cleanup(func() {
 		sqlDB, _ := db.DB()
 		sqlDB.Close()
@@ -376,5 +377,42 @@ func TestSetSorting_NoIdentifier(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestSetSorting_EnqueuesOutbox 验证判级写入与 outbox 入队同一事务：
+// 本地 rev+1，outbox 里出现一条带基础版本（旧 rev）的 sorting.set。
+func TestSetSorting_EnqueuesOutbox(t *testing.T) {
+	db := testDB(t)
+	db.Create(&model.Bobbin{ID: 21, Code: "C21", Rev: 3})
+
+	r := gin.New()
+	h := &handler{db: db, edgeID: "edge-x"}
+	r.POST("/sorting", h.setSorting)
+
+	body, _ := json.Marshal(sortingReq{BobbinCode: "C21", Grade: "AA", DefectCode: "D1"})
+	req := httptest.NewRequest(http.MethodPost, "/sorting", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+
+	var b model.Bobbin
+	db.First(&b, 21)
+	if b.Rev != 4 {
+		t.Fatalf("local rev = %d, want 4", b.Rev)
+	}
+
+	var op outbox.Op
+	if err := db.First(&op).Error; err != nil {
+		t.Fatalf("outbox 无记录: %v", err)
+	}
+	if op.EventType != outbox.EventSortingSet || op.BizKey != "C21" || op.BizRev != 3 {
+		t.Fatalf("outbox op = %+v", op)
+	}
+	if want := outbox.OpKey("edge-x", outbox.EventSortingSet, "C21", 3); op.OpKey != want {
+		t.Fatalf("op_key = %q, want %q", op.OpKey, want)
 	}
 }

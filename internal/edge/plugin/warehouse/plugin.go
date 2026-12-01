@@ -113,7 +113,11 @@ func (p *Plugin) Models() []any {
 }
 
 func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
-	h := &handler{db: db}
+	edgeID := ""
+	if p.cfg != nil {
+		edgeID = p.cfg.Edge.ID
+	}
+	h := &handler{db: db, edgeID: edgeID}
 
 	rg.GET("/warehouses", h.listWarehouses)
 	rg.GET("/warehouses/:id", h.getWarehouse)

@@ -80,6 +80,9 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 		edge.POST("/heartbeat", handleEdgeHeartbeat(hub, edgeSvc, cfgSvc, relSvc))
 		edge.POST("/upload", handleEdgeUpload(hub, dispatcher, edgeEventSvc))
 		edge.POST("/upload/batch", handleEdgeUploadBatch(hub, dispatcher, edgeEventSvc))
+		// 手工业务操作上行（判级/称重/装车/仓库出入库）：
+		// 与 PLC 事件通道并行，按业务事实幂等。
+		edge.POST("/ops/batch", handleEdgeOpsBatch(db))
 		edge.POST("/command/ack", handleCommandAck(edgeSvc))
 		edge.GET("/release/download/:version", handleReleaseDownload(relSvc))
 		registerEdgeSyncRoutes(edge, db)
@@ -95,6 +98,8 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 	mgmt := v1.Group("", middleware.JWTAuth())
 	{
 		mgmt.GET("/ws", handleWebSocket(hub))
+		// 边端操作上行里需要人工核对的记录（只读）。
+		mgmt.GET("/edge/ops/dead", handleEdgeOpsDead(db))
 
 		// System (always enabled)
 		mgmt.GET("/system/modules", handleModules(cfg))

@@ -57,6 +57,20 @@ func (s *QualityService) SetWeighingResult(bobbinID int64, weight float64) error
 	return s.computeFinalGrade(bobbinID)
 }
 
+// EvaluateWeightGrade 导出给边端操作上行复用同一套定等规则。
+//
+// 权重等级只由中心按 weighing_rules 计算：边端本地算的值只用于显示，
+// 不能作为权威——规则改过之后边端可能仍是旧版本。
+func (s *QualityService) EvaluateWeightGrade(lotID int64, weight float64) string {
+	return s.evaluateWeightGrade(lotID, weight)
+}
+
+// RecomputeFinalGrade 导出给边端操作上行使用：事实列写完后按
+// sorting/weight/vision 的最差等级重算 final_grade。
+func (s *QualityService) RecomputeFinalGrade(bobbinID int64) error {
+	return s.computeFinalGrade(bobbinID)
+}
+
 // evaluateWeightGrade 按称重规则给丝饼定等。
 //
 // 规则语义是「区间对应等级」：重量落在哪条区间，就取那条区间的等级。

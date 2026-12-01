@@ -92,7 +92,12 @@ func (s *WarehouseService) GetSlotStats(warehouseID int64) (map[string]int, erro
 
 // --- Inbound ---
 
-func (s *WarehouseService) Inbound(warehouseCode string, row, col, layer int, occupantType string, occupantID, lotID int64) error {
+// Inbound 入库一个库位。
+//
+// occupantCode 是占用物的业务编码（栈板编码 / 料车号），由边端现场手工操作
+// 上报。它与 occupantID 同时落库：前者让跨端/人工核对有据可依，后者供本端
+// 关联查询。rev 随事实变更 +1，用于避免下行拉取覆盖未上行的本地变更。
+func (s *WarehouseService) Inbound(warehouseCode string, row, col, layer int, occupantType string, occupantID, lotID int64, occupantCode string) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		var slot model.WarehouseSlot
 		err := tx.Joins("JOIN warehouses ON warehouses.id = warehouse_slots.warehouse_id").
@@ -105,13 +110,18 @@ func (s *WarehouseService) Inbound(warehouseCode string, row, col, layer int, oc
 		if slot.Status != "empty" && slot.Status != "reserved" {
 			return fmt.Errorf("slot %d-%d-%d is %s, cannot inbound", row, col, layer, slot.Status)
 		}
-		return tx.Model(&slot).Updates(map[string]any{
+		updates := map[string]any{
 			"status":        "occupied",
 			"occupant_type": occupantType,
 			"occupant_id":   occupantID,
 			"lot_id":        lotID,
 			"updated_at":    time.Now(),
-		}).Error
+			"rev":           gorm.Expr("rev + 1"),
+		}
+		if occupantCode != "" {
+			updates["occupant_code"] = occupantCode
+		}
+		return tx.Model(&slot).Updates(updates).Error
 	})
 }
 
@@ -134,8 +144,10 @@ func (s *WarehouseService) Outbound(warehouseCode string, row, col, layer int) e
 			"status":        "empty",
 			"occupant_type": "",
 			"occupant_id":   nil,
+			"occupant_code": "",
 			"lot_id":        nil,
 			"updated_at":    time.Now(),
+			"rev":           gorm.Expr("rev + 1"),
 		}).Error
 	})
 }

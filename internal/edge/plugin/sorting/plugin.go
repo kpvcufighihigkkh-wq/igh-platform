@@ -21,10 +21,10 @@ func init() {
 type Plugin struct {
 	cfg *config.EdgeConfig
 	// 运行时依赖：由 app 在启动时通过 SetRuntime 注入
-	prt   *printer.Client
-	plc   *plc.Manager
-	ctrl  *PrinterController
-	db    *gorm.DB
+	prt  *printer.Client
+	plc  *plc.Manager
+	ctrl *PrinterController
+	db   *gorm.DB
 }
 
 func (p *Plugin) Type() string { return "sorting" }
@@ -87,7 +87,11 @@ func (p *Plugin) Models() []any {
 }
 
 func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
-	h := &handler{db: db}
+	edgeID := ""
+	if p.cfg != nil {
+		edgeID = p.cfg.Edge.ID
+	}
+	h := &handler{db: db, edgeID: edgeID}
 
 	rg.GET("/bobbins", h.listBobbins)
 	rg.GET("/bobbins/:id", h.getBobbin)

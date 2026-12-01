@@ -1,18 +1,32 @@
 package warehouse
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
 	"gorm.io/gorm"
 )
 
 type handler struct {
-	db *gorm.DB
+	db     *gorm.DB
+	edgeID string
+}
+
+var (
+	errSlotUnavailable = errors.New("slot not available")
+	errSlotEmpty       = errors.New("slot is not occupied")
+)
+
+// warehouseKey 是仓库操作跨端定位的自然键：仓库编码 + 行列层。
+// 边端与中心的 warehouse_slots 自增 id 不同域，不能互传。
+func warehouseKey(code string, row, col, layer int) string {
+	return code + ":" + strconv.Itoa(row) + "-" + strconv.Itoa(col) + "-" + strconv.Itoa(layer)
 }
 
 func (h *handler) listWarehouses(c *gin.Context) {
@@ -96,7 +110,10 @@ type inboundReq struct {
 	Col          int    `json:"col" binding:"required"`
 	Layer        int    `json:"layer" binding:"required"`
 	OccupantType string `json:"occupant_type" binding:"required"`
-	OccupantID   int64  `json:"occupant_id" binding:"required"`
+	OccupantID   int64  `json:"occupant_id"`
+	// OccupantCode 是跨端可靠标识（栈板编码 / 料车号）；occupant_id 仍接受，
+	// 用于本地页面的历史调用，但上行只带编码。
+	OccupantCode string `json:"occupant_code"`
 	LotID        *int64 `json:"lot_id"`
 }
 
@@ -107,29 +124,69 @@ func (h *handler) inbound(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: err.Error()})
 		return
 	}
+	if req.OccupantID <= 0 && req.OccupantCode == "" {
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "缺少 occupant_id 或 occupant_code"})
+		return
+	}
 
-	var slot model.WarehouseSlot
-	err := h.db.Where("warehouse_id = ? AND row_no = ? AND col_no = ? AND layer_no = ?",
-		warehouseID, req.Row, req.Col, req.Layer).First(&slot).Error
+	occurred := time.Now()
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var slot model.WarehouseSlot
+		if err := tx.Where("warehouse_id = ? AND row_no = ? AND col_no = ? AND layer_no = ?",
+			warehouseID, req.Row, req.Col, req.Layer).First(&slot).Error; err != nil {
+			return err
+		}
+		if slot.Status != "empty" && slot.Status != "reserved" {
+			return errSlotUnavailable
+		}
+
+		// 本地写库与 outbox 入队同一事务：现场看到的"已入库"必须和
+		// 中心收到的入库事实一致，不能一半成一半不成。
+		var occupantID any
+		if req.OccupantID > 0 {
+			occupantID = req.OccupantID
+		}
+		if err := tx.Model(&slot).Updates(map[string]any{
+			"status":        "occupied",
+			"occupant_type": req.OccupantType,
+			"occupant_id":   occupantID,
+			"occupant_code": req.OccupantCode,
+			"lot_id":        req.LotID,
+			"updated_at":    time.Now(),
+			"rev":           gorm.Expr("rev + 1"),
+		}).Error; err != nil {
+			return err
+		}
+
+		code, err := h.warehouseCode(tx, warehouseID)
+		if err != nil {
+			return err
+		}
+		lotCode, err := h.lotCode(tx, req.LotID)
+		if err != nil {
+			return err
+		}
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventWarehouseIn,
+			warehouseKey(code, req.Row, req.Col, req.Layer), slot.Rev, map[string]any{
+				"warehouse_code": code,
+				"row":            req.Row,
+				"col":            req.Col,
+				"layer":          req.Layer,
+				"occupant_type":  req.OccupantType,
+				"occupant_code":  req.OccupantCode,
+				"lot_code":       lotCode,
+				"occurred_at":    occurred.Format(time.RFC3339),
+			})
+	})
 	if err != nil {
-		c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "slot not found"})
-		return
-	}
-	if slot.Status != "empty" && slot.Status != "reserved" {
-		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "slot not available"})
-		return
-	}
-
-	// 写库失败必须报错：返回 200 会让现场以为货已入账，
-	// 实际库位仍是空的，账面与实物直接对不上。
-	if err := h.db.Model(&slot).Updates(map[string]any{
-		"status":        "occupied",
-		"occupant_type": req.OccupantType,
-		"occupant_id":   req.OccupantID,
-		"lot_id":        req.LotID,
-		"updated_at":    time.Now(),
-	}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "slot not found"})
+		case errors.Is(err, errSlotUnavailable):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "slot not available"})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})
@@ -149,31 +206,77 @@ func (h *handler) outbound(c *gin.Context) {
 		return
 	}
 
-	var slot model.WarehouseSlot
-	err := h.db.Where("warehouse_id = ? AND row_no = ? AND col_no = ? AND layer_no = ?",
-		warehouseID, req.Row, req.Col, req.Layer).First(&slot).Error
-	if err != nil {
-		c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "slot not found"})
-		return
-	}
-	if slot.Status != "occupied" {
-		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "slot is not occupied"})
-		return
-	}
+	occurred := time.Now()
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var slot model.WarehouseSlot
+		if err := tx.Where("warehouse_id = ? AND row_no = ? AND col_no = ? AND layer_no = ?",
+			warehouseID, req.Row, req.Col, req.Layer).First(&slot).Error; err != nil {
+			return err
+		}
+		if slot.Status != "occupied" {
+			return errSlotEmpty
+		}
 
-	// 出库失败必须报错：返回 200 会让现场以为货已出库，
-	// 实际库位仍标记为占用，后续入库会被误判为"库位不可用"。
-	if err := h.db.Model(&slot).Updates(map[string]any{
-		"status":        "empty",
-		"occupant_type": "",
-		"occupant_id":   nil,
-		"lot_id":        nil,
-		"updated_at":    time.Now(),
-	}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		// 出库失败必须报错：返回 200 会让现场以为货已出库，实际库位仍占用，
+		// 后续入库会被误判为"库位不可用"。
+		if err := tx.Model(&slot).Updates(map[string]any{
+			"status":        "empty",
+			"occupant_type": "",
+			"occupant_id":   nil,
+			"occupant_code": "",
+			"lot_id":        nil,
+			"updated_at":    time.Now(),
+			"rev":           gorm.Expr("rev + 1"),
+		}).Error; err != nil {
+			return err
+		}
+
+		code, err := h.warehouseCode(tx, warehouseID)
+		if err != nil {
+			return err
+		}
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventWarehouseOut,
+			warehouseKey(code, req.Row, req.Col, req.Layer), slot.Rev, map[string]any{
+				"warehouse_code": code,
+				"row":            req.Row,
+				"col":            req.Col,
+				"layer":          req.Layer,
+				"occurred_at":    occurred.Format(time.RFC3339),
+			})
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "slot not found"})
+		case errors.Is(err, errSlotEmpty):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "slot is not occupied"})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})
+}
+
+// warehouseCode 取本地仓库编码，作为跨端上行定位键。
+func (h *handler) warehouseCode(tx *gorm.DB, warehouseID int64) (string, error) {
+	var wh model.Warehouse
+	if err := tx.Select("code").First(&wh, warehouseID).Error; err != nil {
+		return "", err
+	}
+	return wh.Code, nil
+}
+
+// lotCode 把本地批次 id 翻成批号；未选批次时返回空串。
+func (h *handler) lotCode(tx *gorm.DB, lotID *int64) (string, error) {
+	if lotID == nil || *lotID <= 0 {
+		return "", nil
+	}
+	var lot model.Lot
+	if err := tx.Select("code").First(&lot, *lotID).Error; err != nil {
+		return "", err
+	}
+	return lot.Code, nil
 }
 
 func (h *handler) listLots(c *gin.Context) {

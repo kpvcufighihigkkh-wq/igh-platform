@@ -8,6 +8,7 @@ import (
 	edgeconfig "github.com/igh-platform/igh-platform/internal/edge/config"
 	"github.com/igh-platform/igh-platform/internal/edge/database"
 	"github.com/igh-platform/igh-platform/internal/edge/ha"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/edge/plc"
 	"github.com/igh-platform/igh-platform/internal/edge/plugin"
 	"github.com/igh-platform/igh-platform/internal/edge/printer"
@@ -46,7 +47,7 @@ func New(cfg *config.EdgeConfig) (*Edge, error) {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
-	if err := database.AutoMigrate(db, p.Models()...); err != nil {
+	if err := database.AutoMigrate(db, append(p.Models(), &outbox.Op{})...); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
 	logger.L.Info("database migrated")

@@ -472,7 +472,7 @@ func (d *Dispatcher) handleWarehouseIn(event types.EdgeEvent) {
 	col := intFromPayload(slot, "col")
 	layer := intFromPayload(slot, "layer")
 
-	if err := d.warehouse.Inbound(whCode, row, col, layer, occupantType, occupantID, lotID); err != nil {
+	if err := d.warehouse.Inbound(whCode, row, col, layer, occupantType, occupantID, lotID, firstString(p, "occupant_code")); err != nil {
 		logger.L.Errorw("warehouse inbound failed", "error", err)
 		return
 	}
