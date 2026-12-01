@@ -10,15 +10,28 @@ import (
 type simulationProtocol struct {
 	mu        sync.Mutex
 	connected bool
-	areas     map[int][]byte // dbNumber -> writable data
+	// areas 是"客户端写入层"。
+	//
+	// 为什么需要掩码而不是只用一块缓冲：写入缓冲会按长度补 0，
+	// 但 0 既可能是"客户端写了 0"，也可能是"这个地址从没写过"。
+	// 直接把整块缓冲覆盖到生成结果上，会把没写过的字段（例如
+	// POSITION_Name、CodeNumber）全部抹成 0。mask 逐字节记录
+	// "这一字节是否被显式写过"，读取时只叠加 mask 为真的字节。
+	areas     map[int]*simArea
 	startTime time.Time
 	readCount map[int]int64 // dbNumber -> read count for time-based variation
 	profile   *SimProfile   // 非空时按真实点表产数据
 }
 
+// simArea 是单个 DB 的客户端写入层。
+type simArea struct {
+	data []byte // 写入值
+	mask []byte // 1 = 该偏移被客户端显式写过
+}
+
 func newSimulationProtocol() Protocol {
 	return &simulationProtocol{
-		areas:     make(map[int][]byte),
+		areas:     make(map[int]*simArea),
 		readCount: make(map[int]int64),
 	}
 }
@@ -26,7 +39,7 @@ func newSimulationProtocol() Protocol {
 // newSimulationProtocolWithProfile 创建"按真实点表产数据"的仿真协议。
 func newSimulationProtocolWithProfile(profile *SimProfile) Protocol {
 	return &simulationProtocol{
-		areas:     make(map[int][]byte),
+		areas:     make(map[int]*simArea),
 		readCount: make(map[int]int64),
 		profile:   profile,
 	}
@@ -59,21 +72,32 @@ func (s *simulationProtocol) ReadArea(dbNumber int, start int, size int) ([]byte
 	if !s.connected {
 		return nil, &plcError{"simulation: not connected"}
 	}
+	if start < 0 || size < 0 {
+		return nil, &plcError{"simulation: negative offset or size"}
+	}
 
 	s.readCount[dbNumber]++
 	count := s.readCount[dbNumber]
 	elapsed := time.Since(s.startTime).Seconds()
 
-	if written, ok := s.areas[dbNumber]; ok && len(written) >= start+size {
-		buf := make([]byte, size)
-		copy(buf, written[start:start+size])
-		return buf, nil
-	}
-
 	buf := make([]byte, size)
 	// 优先按真实点表生成；没有点表时退回旧的通用仿真。
 	if !s.fillFromProfile(buf, dbNumber, start, elapsed) {
 		s.generateData(buf, dbNumber, start, count, elapsed)
+	}
+
+	// 再叠加客户端写入层：只有显式写过的字节才覆盖生成值。
+	// 这样握手里回写 SlotAck 之类的字节不会把同块里的其它字段抹掉。
+	if a, ok := s.areas[dbNumber]; ok && a != nil {
+		for i := 0; i < size; i++ {
+			off := start + i
+			if off < 0 || off >= len(a.mask) {
+				break
+			}
+			if a.mask[off] != 0 {
+				buf[i] = a.data[off]
+			}
+		}
 	}
 	return buf, nil
 }
@@ -85,19 +109,29 @@ func (s *simulationProtocol) WriteArea(dbNumber int, start int, data []byte) err
 	if !s.connected {
 		return &plcError{"simulation: not connected"}
 	}
+	if start < 0 {
+		// 负偏移会让切片直接 panic；HTTP /edge/plc/write 的 start 来自外部。
+		return &plcError{"simulation: negative start"}
+	}
 
-	area, ok := s.areas[dbNumber]
-	if !ok || len(area) < start+len(data) {
-		newSize := start + len(data)
-		if len(area) > newSize {
-			newSize = len(area)
-		}
-		newArea := make([]byte, newSize)
-		copy(newArea, area)
-		area = newArea
+	area := s.areas[dbNumber]
+	if area == nil {
+		area = &simArea{}
 		s.areas[dbNumber] = area
 	}
-	copy(area[start:], data)
+	need := start + len(data)
+	if need > len(area.data) {
+		grown := make([]byte, need)
+		copy(grown, area.data)
+		area.data = grown
+		grownMask := make([]byte, need)
+		copy(grownMask, area.mask)
+		area.mask = grownMask
+	}
+	copy(area.data[start:], data)
+	for i := range data {
+		area.mask[start+i] = 1
+	}
 	return nil
 }
 

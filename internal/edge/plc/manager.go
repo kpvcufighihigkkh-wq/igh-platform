@@ -466,11 +466,16 @@ func (m *Manager) pollGroup(dev *DeviceState, group config.PLCPollGroup) error {
 
 		key := p.Key()
 		values[key] = value
+		// lastValues 会被 /edge/plc/values 的 Values() 并发读取（那里持 dev.mu）。
+		// 写入必须用同一把锁：否则 Go 运行时会以
+		// "concurrent map iteration and map write" 直接崩溃（应用新点表时最容易触发）。
+		dev.mu.Lock()
 		prev, existed := dev.lastValues[key]
 		if !existed || !valuesEqual(prev, value) {
 			dev.lastValues[key] = value
 			changed[key] = value
 		}
+		dev.mu.Unlock()
 	}
 
 	if len(changed) > 0 && m.onEvent != nil {

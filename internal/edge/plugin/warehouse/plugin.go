@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/igh-platform/igh-platform/internal/edge/plc"
 	"github.com/igh-platform/igh-platform/internal/edge/plugin"
+	"github.com/igh-platform/igh-platform/internal/edge/printer"
 	"github.com/igh-platform/igh-platform/internal/shared/config"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
@@ -15,6 +16,12 @@ import (
 func init() {
 	plugin.Register(&Plugin{})
 }
+
+// app.New 用这个精确签名做接口断言来注入 PLC 管理器。
+// 写成编译期断言，避免参数类型漂移后接口静默不匹配。
+var _ interface {
+	SetRuntime(*gorm.DB, *printer.Client, *plc.Manager)
+} = (*Plugin)(nil)
 
 type Plugin struct {
 	mu  sync.Mutex
@@ -45,7 +52,11 @@ func (p *Plugin) Configure(cfg *config.EdgeConfig) {
 //
 // 与其它工位同理：Configure 阶段 plc.Manager 还没构造，
 // 必须由 app 在就绪后补注入。
-func (p *Plugin) SetRuntime(db *gorm.DB, _ any, plcMgr *plc.Manager) {
+//
+// 注意第二个参数的类型必须与 app.New 的接口断言完全一致
+// （*printer.Client）。之前写成 any，签名不满足接口，控制器永远
+// 不会被创建，表现为"库位信号一直没人处理"且没有任何报错。
+func (p *Plugin) SetRuntime(db *gorm.DB, _ *printer.Client, plcMgr *plc.Manager) {
 	p.mu.Lock()
 	p.db = db
 	p.plc = plcMgr
