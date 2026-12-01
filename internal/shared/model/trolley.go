@@ -3,9 +3,12 @@ package model
 import "time"
 
 type Trolley struct {
-	ID          int64     `gorm:"primaryKey" json:"id"`
-	Number      int       `json:"number"`
-	RFID        string    `gorm:"size:64;uniqueIndex" json:"rfid,omitempty"`
+	ID     int64 `gorm:"primaryKey" json:"id"`
+	Number int   `json:"number"`
+	// RFID 的空串表示"未绑定卡"，不是同一个实体。唯一索引只约束非空值，
+	// 否则第二辆无卡油车会撞唯一键（现场多数车没有 RFID，会直接卡住装车）。
+	// 已有库由 database.ensureTrolleyRFIDIndex 就地修正。
+	RFID        string    `gorm:"size:64;uniqueIndex:idx_trolleys_rf_id,where:rf_id <> ''" json:"rfid,omitempty"`
 	LotID       *int64    `gorm:"index" json:"lot_id,omitempty"`
 	DoffingIDs  string    `gorm:"type:text" json:"doffing_ids"`
 	LoadingTime time.Time `json:"loading_time"`
