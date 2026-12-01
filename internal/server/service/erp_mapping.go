@@ -43,6 +43,21 @@ type MappingDoc struct {
 	Tables map[string]TableMapping `mapstructure:"tables" yaml:"tables"`
 }
 
+// validateMapping 校验一张映射是否足以保证幂等写入。
+//
+// 关键是 key 必须同时出现在 columns 里：只校验"key 非空"时，
+// INSERT 会漏掉主键列，ON DUPLICATE KEY UPDATE 永远不命中，
+// 每次重推都插入一条新行——表面上推送成功，ERP 侧却在长重复数据。
+func validateMapping(m TableMapping) error {
+	if strings.TrimSpace(m.Key) == "" {
+		return fmt.Errorf("缺少 key 列，无法保证幂等")
+	}
+	if _, ok := m.Columns[m.Key]; !ok {
+		return fmt.Errorf("key 列 %q 不在 columns 中，重推会插入重复行", m.Key)
+	}
+	return nil
+}
+
 // LoadMappings 从 <configDir>/erp/mapping.yaml 读取字段映射。
 //
 // 为什么映射要配置化：ERP 侧的字段名与语义由对方系统决定，
@@ -75,6 +90,11 @@ func LoadMappings(configDir string) map[string]TableMapping {
 			logger.L.Warnw("erp: 映射没有列定义，已跳过", "table", name)
 			continue
 		}
+		// 配置有误时保留映射：推送时报出具体原因，比变成"没有映射"更好排查。
+		if err := validateMapping(m); err != nil {
+			logger.L.Warnw("erp: 映射配置有误，推送时将按不可重试失败处理",
+				"table", name, "error", err)
+		}
 		out[name] = m
 	}
 	logger.L.Infow("erp mappings loaded", "tables", len(out))
@@ -82,7 +102,26 @@ func LoadMappings(configDir string) map[string]TableMapping {
 }
 
 // SetMappings 注入字段映射（由 main 在启动时载入）。
-func (s *ERPService) SetMappings(m map[string]TableMapping) { s.mappings = m }
+//
+// 顺带交叉校验 integration.yaml 的 tables 与 mapping.yaml：
+// 只配了推送却没配映射的表在这里点名，免得第一次落筒入队后
+// 才在队列里看到一条 dead。
+func (s *ERPService) SetMappings(m map[string]TableMapping) {
+	s.mappings = m
+	if s.Mode() != ModePushOnly {
+		return
+	}
+	for _, t := range s.config.PushOnly.Tables {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if _, ok := m[t]; !ok {
+			logger.L.Warnw("erp: 推送表缺少字段映射，推送会失败",
+				"table", t, "hint", "检查 erp/mapping.yaml")
+		}
+	}
+}
 
 // buildView 把一条业务记录展开成"可被映射规则寻址"的视图。
 //
@@ -97,7 +136,7 @@ func (s *ERPService) buildView(item model.ERPSyncQueue) (map[string]any, error) 
 	case "pallets":
 		return s.palletView(item.RecordID)
 	default:
-		return nil, fmt.Errorf("erp: 表 %q 没有视图构造器", item.Target)
+		return nil, permanentf("erp: 表 %q 没有视图构造器", item.Target)
 	}
 }
 

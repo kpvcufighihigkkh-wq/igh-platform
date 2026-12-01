@@ -18,7 +18,11 @@ push_only:
   tables: [doffings, trolleys]
   trigger: "on_event"
   retry: 3
+  # 单次推送的超时（秒）：既管连接握手，也管 SQL 执行。
   timeout_sec: 10
+  # 后台自动推送间隔（秒），缺省 30。
+  # 启动先跑一轮，之后每到间隔先复活到期的可重试失败，再推送 pending。
+  interval_sec: 30
 
 bidirectional:
   api_endpoint: "http://10.30.31.70:8080/api"

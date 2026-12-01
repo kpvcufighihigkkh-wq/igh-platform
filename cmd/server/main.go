@@ -65,13 +65,21 @@ func main() {
 	go hub.Run()
 
 	// ERP 集成是旁路能力：配置 disabled（默认）时 dispatcher 不会入队任何数据。
-	// 两个消费者（dispatcher 入队、router 提供查询/重试接口）共用同一份配置与服务实例，
-	// 否则"入队用 A 配置、推送用 B 配置"这种漂移很难查。
+	// 入队（dispatcher）、后台推送（Run）、查询/重试接口（router）共用同一份
+	// 配置与服务实例，否则"入队用 A 配置、推送用 B 配置"这种漂移很难查。
 	erpCfg := service.LoadERPConfig(config.ConfigDir())
 	erpSvc := service.NewERPService(db, erpCfg)
 	// 字段映射由配置驱动：ERP 侧字段名与我们完全不同，写在 mapping.yaml 里，
 	// 对方改表结构时只改配置，不用改代码重新发版。
 	erpSvc.SetMappings(service.LoadMappings(config.ConfigDir()))
+
+	// 后台推送。disabled 时不启动，POST /erp/process 也会在 IsEnabled 处早退，
+	// 队列完全不动——现场靠这一条用配置彻底关掉 ERP 集成。
+	if erpSvc.IsEnabled() {
+		go erpSvc.Run(context.Background())
+	}
+	// 退出时释放 ERP 连接池；未启用时是空操作。
+	defer erpSvc.Close()
 
 	dispatcher := eventbus.NewDispatcher(db, cfg.Modules, erpSvc, erpCfg.PushTables())
 

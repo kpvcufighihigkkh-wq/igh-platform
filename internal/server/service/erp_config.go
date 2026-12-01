@@ -51,6 +51,7 @@ func LoadERPConfig(configDir string) ERPConfig {
 	logger.L.Infow("erp config loaded", "mode", cfg.Mode,
 		"push_tables", cfg.PushTables(),
 		"retry", cfg.PushOnly.Retry, "timeout_sec", cfg.PushOnly.TimeoutSec,
+		"interval_sec", cfg.PushOnly.IntervalSec,
 		"target", cfg.PushOnly.Target)
 	return cfg
 }

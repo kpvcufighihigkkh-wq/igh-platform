@@ -53,36 +53,36 @@ func pushOnlyConfig() ERPConfig {
 	return cfg
 }
 
-// TestPushToERP_PushOnlyFailsLoudly 是这个修复的核心断言。
+// TestPushToERP_NoMappingFailsAndNeverSent 验证没配映射时显式失败、绝不标 sent。
 //
 // 旧实现只打一条日志就 return nil，于是 ProcessQueue 把队列项标成 sent。
 // 那等于告诉系统"已经推给 ERP 了"——实际什么都没推，而且永远不会重试。
-// 现在必须返回错误，队列项保持 failed 并记录原因。
-func TestPushToERP_PushOnlyFailsLoudly(t *testing.T) {
+// 缺映射属于改配置才能好的错误，归类为不可重试：状态置 dead 并记录原因。
+func TestPushToERP_NoMappingFailsAndNeverSent(t *testing.T) {
 	db := newERPTestDB(t)
 	svc := NewERPService(db, pushOnlyConfig())
 	item := seedQueue(t, db, "doffings")
 
 	err := svc.pushToERP(*item)
 	if err == nil {
-		t.Fatal("push_only 未实现，必须返回错误；返回 nil 会把队列项标成 sent")
+		t.Fatal("没有字段映射必须返回错误；返回 nil 会把队列项标成 sent")
+	}
+	if !isPermanentERPError(err) {
+		t.Error("缺映射应归类为不可重试错误")
 	}
 
 	svc.ProcessQueue()
 
 	var got model.ERPSyncQueue
 	db.First(&got, item.ID)
-	if got.Status != "failed" {
-		t.Errorf("status = %q, want failed（不能标成 sent）", got.Status)
+	if got.Status != "dead" {
+		t.Errorf("status = %q, want dead（不能标成 sent）", got.Status)
 	}
 	if got.SentAt != nil {
 		t.Error("sent_at 不该被写入")
 	}
 	if got.ErrorMessage == "" {
 		t.Error("error_message 应记录失败原因，便于现场排查")
-	}
-	if got.RetryCount != 1 {
-		t.Errorf("retry_count = %d, want 1", got.RetryCount)
 	}
 }
 

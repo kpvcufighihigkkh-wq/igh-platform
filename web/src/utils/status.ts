@@ -4,7 +4,7 @@ const statusMap: Record<string, string> = {
   full: '满车', partial: '部分', packed: '已包装',
   running: '运行中', stopped: '已停机', offline: '离线', online: '在线', unknown: '未检测',
   created: '已创建', acknowledged: '已确认', resolved: '已解决',
-  maintenance: '维护中', synced: '已同步', failed: '失败',
+  maintenance: '维护中', synced: '已同步', failed: '失败', sent: '已推送', dead: '已终止',
   in_use: '在用', deactivated: '停用', fault: '故障',
   idle: '空闲', transit: '运输中', charging: '充电',
 }

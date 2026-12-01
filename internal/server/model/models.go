@@ -193,12 +193,16 @@ type Vehicle struct {
 }
 
 type ERPSyncQueue struct {
-	ID           int64      `gorm:"primaryKey" json:"id"`
-	Target       string     `gorm:"size:32" json:"target"`
-	RecordID     int64      `json:"record_id"`
-	Payload      string     `gorm:"type:text" json:"payload"`
-	Status       string     `gorm:"size:16;default:pending;index" json:"status"`
-	RetryCount   int        `gorm:"default:0" json:"retry_count"`
+	ID         int64  `gorm:"primaryKey" json:"id"`
+	Target     string `gorm:"size:32" json:"target"`
+	RecordID   int64  `json:"record_id"`
+	Payload    string `gorm:"type:text" json:"payload"`
+	Status     string `gorm:"size:16;default:pending;index" json:"status"`
+	RetryCount int    `gorm:"default:0" json:"retry_count"`
+	// NextRetryAt 是暂时失败后的最早自动重试时间。
+	// 存时间点而不是"睡多久"：进程重启后仍按原计划退避，
+	// 也不会因为停过一段时间就把所有失败项一次性重推。
+	NextRetryAt  *time.Time `gorm:"index" json:"next_retry_at,omitempty"`
 	ErrorMessage string     `json:"error_message,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	SentAt       *time.Time `json:"sent_at,omitempty"`

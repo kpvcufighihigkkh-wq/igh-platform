@@ -32,12 +32,34 @@ import { tStatus, formatTime } from '../../utils/status'
 const stats = ref({ total: 0, pending: 0, failed: 0 })
 const queue = ref<any[]>([])
 
+// 字段名与后端 model.ERPSyncQueue 的 JSON tag 对齐：
+// target / record_id / error_message。早期这里写的是 type / reference_id /
+// last_error，队列非空时整列空白，看起来像"没有数据"。
 const cols = [
-  { title: '类型', key: 'type', width: 100 },
-  { title: '关联ID', key: 'reference_id', width: 80 },
-  { title: '状态', key: 'status', width: 80, render: (r: any) => h(NTag, { type: r.status === 'failed' ? 'error' : r.status === 'synced' ? 'success' : 'default', size: 'small' }, () => tStatus(r.status)) },
-  { title: '重试次数', key: 'retry_count', width: 70 },
-  { title: '错误信息', key: 'last_error', ellipsis: { tooltip: true } },
+  { title: '目标表', key: 'target', width: 110 },
+  { title: '记录ID', key: 'record_id', width: 90 },
+  {
+    title: '状态',
+    key: 'status',
+    width: 90,
+    render: (r: any) =>
+      h(
+        NTag,
+        {
+          type: r.status === 'dead' || r.status === 'failed' ? 'error' : r.status === 'sent' ? 'success' : 'default',
+          size: 'small',
+        },
+        () => tStatus(r.status)
+      ),
+  },
+  { title: '重试次数', key: 'retry_count', width: 80 },
+  { title: '错误信息', key: 'error_message', ellipsis: { tooltip: true } },
+  {
+    title: '下次重试',
+    key: 'next_retry_at',
+    width: 150,
+    render: (r: any) => (r.next_retry_at ? formatTime(r.next_retry_at) : '-'),
+  },
   { title: '时间', key: 'created_at', width: 150, render: (r: any) => formatTime(r.created_at) },
 ]
 

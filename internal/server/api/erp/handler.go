@@ -25,7 +25,17 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, mw ...gin.HandlerFunc) {
 }
 
 func (h *Handler) status(c *gin.Context) {
-	c.JSON(200, types.Response{Code: 0, Data: gin.H{"enabled": h.svc.IsEnabled()}})
+	data := gin.H{"enabled": h.svc.IsEnabled()}
+	// 计数取不到时保持零值而不是整页 500：ERP 页面仍应能打开，
+	// 让现场看到「已启用但统计不可用」比一个打不开的页面好判断。
+	if stats, err := h.svc.QueueStats(); err == nil {
+		data["total"] = stats["pending"] + stats["failed"] + stats["dead"] + stats["sent"]
+		data["pending"] = stats["pending"]
+		// dead 是「人工介入后才继续」的状态，对现场而言它就是失败，
+		// 归入失败计数并让重试按钮可见。
+		data["failed"] = stats["failed"] + stats["dead"]
+	}
+	c.JSON(200, types.Response{Code: 0, Data: data})
 }
 
 func (h *Handler) listQueue(c *gin.Context) {

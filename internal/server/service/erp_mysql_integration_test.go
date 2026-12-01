@@ -1,6 +1,7 @@
 package service
 
 import (
+	"database/sql"
 	"os"
 	"testing"
 	"time"
@@ -97,7 +98,7 @@ func TestPushToMySQL_Integration(t *testing.T) {
 
 	var (
 		gotLot, gotOrder, gotSpec, gotLine, gotWinder, gotPaper string
-		gotCreated                                             time.Time
+		gotCreated                                              time.Time
 	)
 	row := conn.QueryRow(
 		"SELECT lot_code, order_code, specification, line_name, winder_name, created, paper_tube "+
@@ -150,6 +151,95 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// TestPushToMySQL_Integration_ErrorClassification 验证真实 MySQL 的拒绝能被归为 dead。
+//
+// 用映射里一个不存在的列触发 1054（未知列）：改 mapping 才能好，
+// 重试无意义。这里证明分类依据的是驱动返回的 MySQL 错误号，
+// 而不是字符串匹配错误文本。
+func TestPushToMySQL_Integration_ErrorClassification(t *testing.T) {
+	dsn := os.Getenv("IGH_ERP_TEST_DSN")
+	if dsn == "" {
+		t.Skip("未设置 IGH_ERP_TEST_DSN，跳过真实 MySQL 集成测试")
+	}
+
+	db := newMappingTestDB(t)
+	line := sharedmodel.ProductionLine{Code: "L03", Name: "卷绕线03"}
+	db.Create(&line)
+	lot := sharedmodel.Lot{Code: "HX-2026-003", OrderCode: "ERP-003"}
+	db.Create(&lot)
+	d := sharedmodel.Doffing{LineID: line.ID, WinderName: "winder-L03/W1/left",
+		DoffNo: 1, LotID: lot.ID, BobbinCount: 8}
+	db.Create(&d)
+
+	var cfg ERPConfig
+	cfg.Mode = ModePushOnly
+	cfg.PushOnly.Target = dsn
+	cfg.PushOnly.User = envOr("IGH_ERP_TEST_USER", "fangsi_user")
+	cfg.PushOnly.Password = envOr("IGH_ERP_TEST_PASSWORD", "Sn@fangsi")
+
+	m := LoadMappings("../../../configs")["doffings"]
+	m.Columns = map[string]ColumnRule{
+		"id":                 {From: "id"},
+		"no_such_column_xyz": {From: "id"},
+	}
+
+	svc := NewERPService(db, cfg)
+	svc.SetMappings(map[string]TableMapping{"doffings": m})
+	defer svc.Close()
+
+	item := &model.ERPSyncQueue{
+		Target: "doffings", RecordID: d.ID,
+		Payload: `{}`, Status: "pending", CreatedAt: time.Now(),
+	}
+	db.Create(item)
+	svc.ProcessQueue()
+
+	var after model.ERPSyncQueue
+	db.First(&after, item.ID)
+	if after.Status != "dead" {
+		t.Fatalf("状态 = %q, want dead（error=%s）", after.Status, after.ErrorMessage)
+	}
+	if after.RetryCount != 0 {
+		t.Errorf("dead 不该继续累加 retry_count，得到 %d", after.RetryCount)
+	}
+}
+
+// TestPushToMySQL_Integration_UniqueKeyOnId 核对 ERP 表 id 上确有唯一约束。
+//
+// ON DUPLICATE KEY UPDATE 只对主键/唯一索引生效。如果对方表没约束，
+// 代码再"幂等"也会在 ERP 侧长出重复行——这条是幂等承诺的前提。
+func TestPushToMySQL_Integration_UniqueKeyOnId(t *testing.T) {
+	dsn := os.Getenv("IGH_ERP_TEST_DSN")
+	if dsn == "" {
+		t.Skip("未设置 IGH_ERP_TEST_DSN，跳过真实 MySQL 集成测试")
+	}
+
+	var cfg ERPConfig
+	cfg.PushOnly.Target = dsn
+	cfg.PushOnly.User = envOr("IGH_ERP_TEST_USER", "fangsi_user")
+	cfg.PushOnly.Password = envOr("IGH_ERP_TEST_PASSWORD", "Sn@fangsi")
+
+	conn, err := sql.Open("mysql", mysqlDSN(dsn, cfg))
+	if err != nil {
+		t.Fatalf("打开 ERP 库失败: %v", err)
+	}
+	defer conn.Close()
+
+	for _, table := range []string{"doffings", "trolleys"} {
+		var n int
+		err := conn.QueryRow(
+			"SELECT COUNT(*) FROM information_schema.STATISTICS "+
+				"WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? "+
+				"AND COLUMN_NAME = 'id' AND NON_UNIQUE = 0", table).Scan(&n)
+		if err != nil {
+			t.Fatalf("查询 %s 索引失败: %v", table, err)
+		}
+		if n == 0 {
+			t.Errorf("%s.id 上没有主键/唯一索引，ON DUPLICATE KEY UPDATE 不会生效，重推会产生重复行", table)
+		}
+	}
 }
 
 // TestPushToMySQL_Integration_Trolley 验证料车的双落筒扁平化写入。
@@ -205,9 +295,9 @@ func TestPushToMySQL_Integration_Trolley(t *testing.T) {
 
 	conn, _ := svc.erpDB(dsn)
 	var (
-		num, d1ID, d2ID                   int
-		lotCode, orderCode                string
-		line1, winder1, line2, winder2    string
+		num, d1ID, d2ID                int
+		lotCode, orderCode             string
+		line1, winder1, line2, winder2 string
 	)
 	row := conn.QueryRow(
 		"SELECT trolley_number, lot_code, order_code, doffing_1_id, doffing_2_id, "+
