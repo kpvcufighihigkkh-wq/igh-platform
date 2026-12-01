@@ -9,7 +9,10 @@
         </div>
       </div>
       <div class="header-info">
-        <n-tag :type="online ? 'success' : 'error'" size="large" round>
+        <n-tag v-if="edgeApiUnavailable" type="default" size="large" round>
+          中心节点 · 无设备状态
+        </n-tag>
+        <n-tag v-else :type="online ? 'success' : 'error'" size="large" round>
           {{ online ? '在线' : `离线 · 待同步 ${queueDepth} 条` }}
         </n-tag>
         <span class="clock">{{ clock }}</span>
@@ -77,18 +80,69 @@
         </section>
       </div>
 
-      <section class="panel list-panel">
-        <h2>最近栈板</h2>
-        <div class="list">
-          <div v-for="p in pallets" :key="p.id" class="list-item">
-            <span class="mono">{{ p.code }}</span>
-            <span class="mono">{{ p.grade_code || '—' }}</span>
-            <span class="mono">{{ p.bobbin_count }} 锭</span>
-            <span class="muted">{{ formatTime(p.created_at) }}</span>
+      <!-- 底部并排：历史打包单是"这单做完没有、上了哪垛"的交接依据，
+           最近栈板保留给补打标签前的核对。两者同高，随视口收缩。 -->
+      <div class="row history-row">
+        <section class="panel history-panel">
+          <div class="panel-head">
+            <h2>历史打包单</h2>
+            <span class="muted total">共 {{ histTotal }} 条</span>
+            <n-select
+              v-model:value="histStatus"
+              :options="histStatusOpts"
+              size="large"
+              style="width:132px"
+              @update:value="onHistStatusChange"
+            />
+            <!-- 翻页放在标题行：底部页码条要占掉一整行高度，工位屏上宁可多显示两行记录 -->
+            <div class="pager">
+              <button class="page-btn" :disabled="histPage <= 1" @click="gotoPage(histPage - 1)">上一页</button>
+              <span class="page-idx mono">{{ histPage }} / {{ histPages }}</span>
+              <button class="page-btn" :disabled="histPage >= histPages" @click="gotoPage(histPage + 1)">下一页</button>
+            </div>
           </div>
-          <div v-if="!pallets.length" class="empty-hint">暂无栈板记录</div>
-        </div>
-      </section>
+
+          <div class="hist-table">
+            <div class="hist-row hist-thead">
+              <span>单号</span>
+              <span>状态</span>
+              <span>批次</span>
+              <span>托盘</span>
+              <span>时间</span>
+            </div>
+            <div class="hist-body">
+              <div v-for="o in histOrders" :key="o.id" class="hist-row hist-item">
+                <span class="cell-order">
+                  <span class="mono">#{{ o.id }}</span>
+                  <!-- 进度是真实字段 packed_quantity/target_quantity，不另设列以省横向空间 -->
+                  <span class="muted progress">{{ o.packed_quantity }}/{{ o.target_quantity }}</span>
+                </span>
+                <span>
+                  <n-tag :type="orderTagType(o.status)" size="medium">{{ statusText(o.status) }}</n-tag>
+                </span>
+                <span class="mono ellipsis">{{ lotLabel(o.lot_id) }}</span>
+                <span class="mono ellipsis" :title="palletLabel(o.id)">{{ palletLabel(o.id) }}</span>
+                <span class="muted" :title="fullTime(o)">{{ shortTime(o.created_at) }}</span>
+              </div>
+              <div v-if="histError" class="empty-hint err">{{ histError }}</div>
+              <div v-else-if="!histOrders.length" class="empty-hint">暂无打包记录</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel list-panel">
+          <h2>最近栈板</h2>
+          <div class="list">
+            <div v-for="p in pallets" :key="p.id" class="list-item">
+              <span class="mono">{{ p.code }}</span>
+              <span class="mono">{{ p.grade_code || '—' }}</span>
+              <span class="mono">{{ p.bobbin_count }} 锭</span>
+              <span class="muted">{{ formatTime(p.created_at) }}</span>
+            </div>
+            <div v-if="!pallets.length" class="empty-hint">暂无栈板记录</div>
+          </div>
+        </section>
+      </div>
     </div>
 
     <n-modal v-model:show="showCreateOrder" preset="card" title="新建包装订单" style="width:420px">
@@ -145,12 +199,135 @@ const layout = ref<any>(null)
 const plcCount = ref<number | null>(null)
 const plcDelayed = ref(false)
 
+// 中心没有 /edge/config、/edge/plc/values、/edge/sync/status 这几条边端专属接口，
+// 从中心托管打开本页时它们恒 404。404 表示"该节点不提供"，不是"PLC 断线"
+// 或"没配置垛型"——把两者混为一谈会误导现场去查根本不存在的设备故障。
+const edgeApiUnavailable = ref(false)
+
 const creating = ref(false)
 const showCreateOrder = ref(false)
 const newOrder = ref<{ lot_id: number | null; grade_code: string; target_quantity: number }>({
   lot_id: null, grade_code: 'A', target_quantity: 48,
 })
 const lotOpts = computed(() => lots.value.map(l => ({ label: `${l.code} ${l.name || ''}`.trim(), value: l.id })))
+
+// --- 历史打包单 ---
+// 与上面用于"当前订单/新建订单"的数据分开：历史列表有独立的筛选与分页，
+// 混在同一份 orders 里会让 5s 轮询把用户正在翻的页重置掉。
+const HIST_PAGE_SIZE = 10
+const histOrders = ref<any[]>([])
+const histTotal = ref(0)
+const histPage = ref(1)
+const histStatus = ref<string>('')
+const histError = ref('')
+// 全部批次：历史单可能挂在已结束的批次上，只用 active 批次查不到编码
+const allLots = ref<any[]>([])
+
+const histStatusOpts = [
+  { label: '全部状态', value: '' },
+  { label: '待处理', value: 'pending' },
+  { label: '进行中', value: 'in_progress' },
+  { label: '已完成', value: 'completed' },
+]
+
+const histPages = computed(() => Math.max(1, Math.ceil(histTotal.value / HIST_PAGE_SIZE)))
+
+// lotMap 合并两个来源：active 批次（新建订单用）与全量批次（历史单编码解析）。
+// 边端 /lots 缺省只返回 active，查不到就显示 "批次 #id"——不猜编码。
+const lotMap = computed(() => {
+  const m: Record<number, string> = {}
+  for (const l of [...allLots.value, ...lots.value]) m[l.id] = l.code
+  return m
+})
+
+// 托盘归属只认 pallets.packing_order_id（真实关联字段），不按时间窗猜。
+const palletMap = computed(() => {
+  const m: Record<number, string[]> = {}
+  for (const p of pallets.value) {
+    if (p.packing_order_id == null) continue
+    const codes = m[p.packing_order_id] || (m[p.packing_order_id] = [])
+    codes.push(p.code)
+  }
+  return m
+})
+
+function lotLabel(id: number) { return lotMap.value[id] || `批次 #${id}` }
+
+function palletLabel(orderId: number) {
+  const codes = palletMap.value[orderId]
+  if (!codes?.length) return '—'
+  return codes.length > 2 ? `${codes.slice(0, 2).join('、')} +${codes.length - 2}` : codes.join('、')
+}
+
+// 状态色与顶部在线徽标同一套语义：进行中用信息蓝、已完成为成功绿、待处理为警示黄
+function orderTagType(s: string): 'default' | 'info' | 'success' | 'warning' {
+  if (s === 'completed') return 'success'
+  if (s === 'in_progress') return 'info'
+  if (s === 'pending') return 'warning'
+  return 'default'
+}
+
+// 工位屏一屏只看最近的操作，完整日期放 tooltip
+function shortTime(ts?: string) {
+  if (!ts) return '—'
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return '—'
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+function fullTime(o: any) {
+  const done = o.completed_at ? `完成 ${formatTime(o.completed_at)}` : ''
+  return [`创建 ${formatTime(o.created_at)}`, done].filter(Boolean).join(' · ')
+}
+
+async function loadHistory() {
+  // 形状兼容：/packing-orders 是 {items,total}，但仍按 items || data || [] 取值，
+  // 任一端调整形状时不至于整页静默空白。
+  try {
+    const params: Record<string, any> = { page: histPage.value, page_size: HIST_PAGE_SIZE }
+    if (histStatus.value) params.status = histStatus.value
+    const r: any = await http.get('/packing-orders', { params })
+    const items = r.data?.items || r.data || []
+    histOrders.value = Array.isArray(items) ? items : []
+    histTotal.value = r.data?.total ?? histOrders.value.length
+    histError.value = ''
+    // 最后一页被清空时退回有效页再取一次，否则会停在空页
+    if (!histOrders.value.length && histPage.value > 1) {
+      histPage.value = histPages.value
+      await loadHistory()
+    }
+  } catch {
+    // 历史读取失败只影响本面板，不把整页判成离线：
+    // 这些是查询数据，在线状态由 /edge/sync/status 单独决定。
+    histError.value = '历史打包单读取失败'
+    histOrders.value = []
+    histTotal.value = 0
+  }
+}
+
+async function loadAllLots() {
+  try {
+    const r: any = await http.get('/lots?page=1&page_size=100')
+    const items = r.data?.items || r.data || []
+    allLots.value = Array.isArray(items) ? items : []
+  } catch {
+    // 只用于显示批次编码，失败退回 "批次 #id"
+    allLots.value = []
+  }
+}
+
+function onHistStatusChange() {
+  histPage.value = 1
+  loadHistory()
+}
+
+function gotoPage(p: number) {
+  const next = Math.min(Math.max(1, p), histPages.value)
+  if (next === histPage.value) return
+  histPage.value = next
+  loadHistory()
+}
 
 let timer: any
 let plcTimer: any
@@ -227,6 +404,8 @@ async function doCreateOrder() {
     })
     message.success('订单已创建')
     showCreateOrder.value = false
+    // 新单会出现在历史列表第一页，回到首页刷新，避免用户停在旧页看不到
+    histPage.value = 1
     await load()
   } catch (e: any) {
     message.error(e?.response?.data?.message || '创建失败')
@@ -240,8 +419,13 @@ async function loadStatus() {
     const r: any = await http.get('/edge/sync/status')
     online.value = r.data?.online !== false
     queueDepth.value = r.data?.queue_depth || 0
-  } catch {
-    online.value = false
+  } catch (e: any) {
+    // 404 = 当前节点没有这条接口（中心），不能报"离线"。
+    if (e?.response?.status === 404) {
+      edgeApiUnavailable.value = true
+    } else {
+      online.value = false
+    }
   }
 }
 
@@ -271,16 +455,18 @@ async function loadLayout() {
       layers,
       capacity: totalPositions * per,
     }
-  } catch {
+  } catch (e: any) {
     layout.value = null
+    if (e?.response?.status === 404) edgeApiUnavailable.value = true
   }
 }
 
 async function load() {
   try {
+    // 栈板取 100 条：既撑起"最近栈板"，也让历史单的托盘归属映射覆盖到更多订单
     const [oRes, pRes, lRes]: any[] = await Promise.all([
       http.get('/packing-orders?page=1&page_size=20'),
-      http.get('/pallets?page=1&page_size=20'),
+      http.get('/pallets?page=1&page_size=100'),
       http.get('/lots?status=active&page=1&page_size=100'),
     ])
     orders.value = oRes.data?.items || []
@@ -289,6 +475,9 @@ async function load() {
   } catch {
     online.value = false
   }
+  // 只在第一页跟随轮询刷新；用户翻到第 2 页以后是在查旧单，
+  // 轮询改页/跳行会让人点错行，故暂停自动刷新，改由筛选/翻页触发。
+  if (histPage.value === 1) loadHistory()
   loadStatus()
 }
 
@@ -307,8 +496,15 @@ async function loadPlc() {
       }
     }
     plcCount.value = null
-  } catch {
-    plcDelayed.value = true
+  } catch (e: any) {
+    // 中心没有 PLC 点表接口（404），此时不该显示"PLC 未连接"：
+    // 现场会跑去查打包机接线，而问题其实是这个节点不采集 PLC。
+    if (e?.response?.status === 404) {
+      edgeApiUnavailable.value = true
+      plcDelayed.value = false
+    } else {
+      plcDelayed.value = true
+    }
     plcCount.value = null
   }
 }
@@ -319,6 +515,7 @@ onMounted(() => {
   load()
   loadLayout()
   loadPlc()
+  loadAllLots()
   timer = setInterval(() => { tick(); load() }, 5000)
   plcTimer = setInterval(loadPlc, 1000)
 })
@@ -351,14 +548,15 @@ onUnmounted(() => { clearInterval(timer); clearInterval(plcTimer) })
 .cell-hint { color:var(--igh-red); font-weight:600; }
 .big { font-family:var(--font-display); font-size:38px; font-weight:600; color:var(--graphite); font-variant-numeric:tabular-nums; }
 
-.layers { flex:1; display:flex; flex-direction:column; gap:10px; justify-content:center; overflow-y:auto; }
+.layers { flex:1; display:flex; flex-direction:column; gap:clamp(4px, 0.7vh, 10px); justify-content:center; justify-content:safe center; overflow-y:auto; }
 .layer { display:flex; align-items:center; gap:12px; }
 .layer-label { width:36px; font-family:var(--font-mono); font-size:13px; color:var(--steel-light); text-align:right; }
 .cells { display:flex; gap:8px; flex-wrap:wrap; }
 
-/* 格子比进度条有用：它回答"下一个装哪" */
+/* 格子比进度条有用：它回答"下一个装哪"。
+   尺寸随视口高度收缩：768 高的工位屏也要 6 层整屏可见，不能靠滚动找层。 */
 .cell {
-  width:64px; height:64px; border-radius:2px;
+  width:clamp(40px, 5.2vh, 64px); height:clamp(40px, 5.2vh, 64px); border-radius:2px;
   border:2px solid var(--line); background:var(--plate);
   transition:background .2s, border-color .2s, transform .2s;
 }
@@ -390,10 +588,40 @@ onUnmounted(() => { clearInterval(timer); clearInterval(plcTimer) })
 .btn-primary:active:not(:disabled) { transform:translateY(2px); background:var(--igh-red-deep); }
 .btn-primary:disabled { background:var(--line); color:var(--steel-light); cursor:not-allowed; }
 
-.list-panel { flex:0 0 180px; display:flex; flex-direction:column; min-height:0; }
+/* 底部并排：高度跟随视口（1366×768 工位屏约 230px，大屏最多 264px），
+   上方垛型区仍能拿到主要空间 */
+.history-row { flex:0 0 clamp(208px, 30vh, 264px); min-height:0; }
+.history-panel { flex:1.85; display:flex; flex-direction:column; min-height:0; min-width:0; }
+.list-panel { flex:1; display:flex; flex-direction:column; min-height:0; min-width:0; }
 .list { flex:1; overflow-y:auto; }
 .list-item { display:flex; gap:20px; align-items:center; padding:8px; border-bottom:1px solid var(--line-soft);
   font-size:16px; color:var(--graphite); }
+
+/* 面板标题与控制同排：筛选和翻页都是列表的一部分，不应各占一行高度 */
+.panel-head { display:flex; align-items:center; gap:10px; margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid var(--line-soft); flex-shrink:0; }
+.panel-head h2 { flex:1; margin:0; padding:0; border:none; white-space:nowrap; }
+.panel-head .total { white-space:nowrap; }
+
+.hist-table { flex:1; display:flex; flex-direction:column; min-height:0; }
+/* 列宽按工位屏常见 1366/1024 两种宽度收缩；批次与托盘是可变长文本，给可省略的 fr 列 */
+.hist-row { display:grid; grid-template-columns:104px 96px minmax(0,1fr) minmax(0,1.25fr) 130px;
+  align-items:center; gap:12px; padding:6px 8px; font-size:15px; }
+.hist-thead { flex-shrink:0; border-bottom:1px solid var(--line-soft); font-size:12px; letter-spacing:.04em; color:var(--steel-light); }
+.hist-body { flex:1; overflow-y:auto; min-height:0; }
+.hist-item { border-bottom:1px solid var(--line-soft); color:var(--graphite); }
+.cell-order { display:flex; align-items:baseline; gap:8px; min-width:0; }
+.cell-order .progress { font-size:12px; font-variant-numeric:tabular-nums; }
+.ellipsis { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+.pager { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+/* 翻页按钮按触摸尺寸做（44px 高），戴手套也能稳定点击 */
+.page-btn { height:44px; min-width:76px; padding:0 12px; border:1px solid var(--line); border-radius:2px;
+  background:var(--plate); color:var(--graphite); font-size:15px; cursor:pointer; }
+.page-btn:hover:not(:disabled) { border-color:var(--steel); }
+.page-btn:disabled { color:var(--line); cursor:not-allowed; }
+.page-idx { font-size:15px; color:var(--steel); white-space:nowrap; }
+.empty-hint.err { color:var(--warn); }
+
 .mono { font-family:var(--font-mono); }
 .muted { color:var(--steel-light); font-size:14px; }
 .empty-hint { padding:12px 0; font-size:15px; color:var(--steel-light); }

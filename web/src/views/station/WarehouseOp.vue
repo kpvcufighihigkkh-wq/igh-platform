@@ -20,14 +20,57 @@
           <template #header-extra>
             <n-select v-model:value="selectedId" :options="whOpts" size="small" style="width:160px" @update:value="onWhChange" />
           </template>
-          <WarehouseGrid
-            v-if="warehouse"
-            :rows="warehouse.rows"
-            :cols="warehouse.cols"
-            :layers="warehouse.layers"
-            :slots="slots"
-            @slot-click="onSlotClick"
-          />
+          <!-- 网格是主视图；占用清单与出入库记录放在同卡切页，
+               避免在固定高度的工位页上再塞一块把操作区挤出屏幕。 -->
+          <n-tabs v-model:value="leftTab" type="line" size="small">
+            <n-tab-pane name="grid" tab="库位网格">
+              <WarehouseGrid
+                v-if="warehouse"
+                :rows="warehouse.rows"
+                :cols="warehouse.cols"
+                :layers="warehouse.layers"
+                :slots="slots"
+                @slot-click="onSlotClick"
+              />
+              <n-empty v-else description="暂无仓库数据" size="small" style="margin:24px 0" />
+            </n-tab-pane>
+
+            <n-tab-pane name="occupied" tab="当前占用">
+              <div class="tab-note">
+                当前被占用的库位，按最后一次变动时间倒序。每格只保留最后一次变动时间，不是历史流水。
+              </div>
+              <n-data-table
+                v-if="occupiedSlots.length"
+                :columns="occupiedCols"
+                :data="occupiedSlots"
+                :bordered="false"
+                size="small"
+                :max-height="440"
+              />
+              <n-empty v-else description="暂无占用库位" size="small" style="margin:24px 0" />
+            </n-tab-pane>
+
+            <n-tab-pane name="movements" tab="出入库记录">
+              <div class="tab-note">
+                来源：边端 PLC 触发的 warehouse_in / warehouse_out 事件（不含工位手动出入库）；
+                按归档策略保留约 {{ movementMeta.archive_days }} 天。
+              </div>
+              <n-data-table
+                v-if="movements.length"
+                :columns="movementCols"
+                :data="movements"
+                :bordered="false"
+                size="small"
+                :max-height="440"
+              />
+              <n-empty v-else-if="movementState === 'ok'" description="暂无出入库记录" size="small" style="margin:24px 0" />
+              <!-- 边端插件没有这个只读接口：如实说"节点不提供"，
+                   不能伪装成"暂无记录"，否则会被误读成"确实没进出过货"。 -->
+              <n-empty v-else-if="movementState === 'unavailable'" description="当前节点未提供出入库记录接口" size="small" style="margin:24px 0" />
+              <n-empty v-else-if="movementState === 'error'" description="出入库记录加载失败" size="small" style="margin:24px 0" />
+              <n-empty v-else description="加载中…" size="small" style="margin:24px 0" />
+            </n-tab-pane>
+          </n-tabs>
         </n-card>
       </n-gi>
       <n-gi>
@@ -88,7 +131,7 @@
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useMessage } from 'naive-ui'
 import http from '../../api/http'
-import { tStatus } from '../../utils/status'
+import { tStatus, formatTime } from '../../utils/status'
 import { useAuth } from '../../composables/useAuth'
 import LoginModal from '../../components/LoginModal.vue'
 import ModuleAlert from '../../components/ModuleAlert.vue'
@@ -104,6 +147,97 @@ const slots = ref<any[]>([])
 const wStats = ref<Record<string, number>>({ empty: 0, occupied: 0 })
 const trolleys = ref<any[]>([])
 let timer: any
+
+// --- 占用清单 / 出入库记录 ---
+//
+// 两个视图的数据来源不同，不能混为一谈：
+//   当前占用：直接来自 /wh/:id/slots（每格只有最后一次变动时间，不是流水）；
+//   出入库记录：只来自中心 edge_events 的 PLC 事件，工位手动出入库不发事件。
+const leftTab = ref('grid')
+const lots = ref<any[]>([])
+const movements = ref<any[]>([])
+const movementMeta = ref({ archive_days: 30 })
+// ok=接口可用但可能为空；unavailable=该节点没有这个只读接口（边端）；
+// error=请求失败（网络/500），三种情况给不同提示，避免把"取不到"说成"没有"。
+const movementState = ref<'loading' | 'ok' | 'unavailable' | 'error'>('loading')
+// 边端已知没有该接口时不再每 20 秒重复 404，切仓库时允许重新探测。
+const movementsUnavailable = ref(false)
+
+const occupantMap: Record<string, string> = { pallet: '栈板', trolley: '料车' }
+const directionMap: Record<string, string> = { in: '入库', out: '出库' }
+const movementStatusMap: Record<string, string> = {
+  received: '待处理', processed: '已处理', failed: '失败', skipped: '已跳过',
+}
+
+function occupantLabel(t?: string) {
+  return t ? (occupantMap[t] || t) : '—'
+}
+
+// lot_id 是中心内部 id，现场认的是批号：能翻成 code 就翻，翻不到退回 #id，
+// 不猜、不留空。
+function lotLabel(id?: number | null) {
+  if (!id) return '—'
+  const lot = lots.value.find(l => l.id === id)
+  return lot?.code || `#${id}`
+}
+
+const occupiedSlots = computed(() =>
+  slots.value
+    .filter(s => s.status === 'occupied')
+    .slice()
+    .sort((a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime())
+)
+
+const occupiedCols = [
+  { title: '位置', key: 'pos', width: 90, render: (r: any) => `${r.row_no}-${r.col_no}-${r.layer_no}` },
+  { title: '类型', key: 'occupant_type', width: 70, render: (r: any) => occupantLabel(r.occupant_type) },
+  { title: '对象', key: 'occupant_id', width: 80, render: (r: any) => r.occupant_id ? `#${r.occupant_id}` : '—' },
+  { title: '批次', key: 'lot_id', render: (r: any) => lotLabel(r.lot_id) },
+  { title: '最近变动', key: 'updated_at', width: 160, render: (r: any) => formatTime(r.updated_at) },
+]
+
+const movementCols = [
+  { title: '时间', key: 'occurred_at', width: 160, render: (r: any) => formatTime(r.occurred_at) },
+  { title: '方向', key: 'direction', width: 60, render: (r: any) => directionMap[r.direction] || r.direction },
+  { title: '库位', key: 'pos', width: 90, render: (r: any) => `${r.row}-${r.col}-${r.layer}` },
+  { title: '类型', key: 'occupant_type', width: 70, render: (r: any) => occupantLabel(r.occupant_type) },
+  { title: '批次', key: 'lot_id', width: 120, render: (r: any) => lotLabel(r.lot_id) },
+  { title: '状态', key: 'status', width: 80, render: (r: any) => movementStatusMap[r.status] || r.status },
+]
+
+async function loadLots() {
+  try {
+    const res: any = await http.get('/lots?page=1&page_size=100')
+    // /lots 是 {items,total}；仍按全站约定兼容裸数组。
+    lots.value = res.data?.items || res.data || []
+  } catch {
+    // 批次翻译是辅助信息：winding 模块未启用时 /lots 会 403，
+    // 不能因此让仓库页整体失败；列表退回显示 #id。
+    lots.value = []
+  }
+}
+
+async function loadMovements(id: number, force = false) {
+  if (movementsUnavailable.value && !force) return
+  movementState.value = 'loading'
+  try {
+    const res: any = await http.get(`/warehouses/${id}/movements?limit=50`)
+    const data = res.data
+    const rows = data?.items || data || []
+    movements.value = Array.isArray(rows) ? rows : []
+    movementMeta.value = { archive_days: data?.archive_days ?? 30 }
+    movementState.value = 'ok'
+    movementsUnavailable.value = false
+  } catch (e: any) {
+    movements.value = []
+    if (e?.response?.status === 404) {
+      movementsUnavailable.value = true
+      movementState.value = 'unavailable'
+    } else {
+      movementState.value = 'error'
+    }
+  }
+}
 
 // --- 手动入库/出库 ---
 //
@@ -193,21 +327,49 @@ const trolleyCols = [
 async function onWhChange(id: number) {
   warehouse.value = warehouses.value.find(w => w.id === id)
   await loadSlots(id)
+  // 切仓库时重新探测一次：上一次在边端被判为"无接口"，换到中心后应能取到。
+  if (movementsUnavailable.value) void loadMovements(id, true)
 }
 
 async function loadSlots(id: number) {
-  const [sRes, stRes]: any[] = await Promise.all([
-    http.get(`/warehouses/${id}/slots`),
-    http.get(`/warehouses/${id}/stats`),
-  ])
-  slots.value = sRes.data?.items || []
-  wStats.value = stRes.data || { empty: 0, occupied: 0 }
+  // slots 与 stats 分开取：早期用 Promise.all 耦合，stats 单独失败会让整个
+  // loadSlots 抛出，网格退回空数组 —— 页面上就变成"全部空闲"，现场会误判
+  // 库区是空的。库位是主数据，统计只是汇总，二者不能互相拖垮。
+  try {
+    const sRes: any = await http.get(`/warehouses/${id}/slots`)
+    // 后端 /warehouses/:id/slots 返回的是裸数组，不是分页对象。
+    // 兼容两种形状（.items 优先，回退 data 本身），避免再次出现
+    // "库位全空、只剩操作按钮"的静默空白。
+    slots.value = sRes.data?.items || sRes.data || []
+  } catch {
+    slots.value = []
+  }
+  try {
+    const stRes: any = await http.get(`/warehouses/${id}/stats`)
+    wStats.value = stRes.data || { empty: 0, occupied: 0 }
+  } catch {
+    // 统计取不到时保留上一次的值，而不是写 0 —— 写 0 等于谎报"全空"。
+  }
+  // 流水与库位是两个独立源：流水接口失败不能拖垮网格和统计。
+  void loadMovements(id)
 }
 
 async function load() {
-  const [whRes, tRes]: any[] = await Promise.all([http.get('/warehouses'), http.get('/trolleys?page=1&page_size=10')])
+  let whRes: any, tRes: any
+  try {
+    [whRes, tRes] = await Promise.all([
+      http.get('/warehouses'),
+      http.get('/trolleys?page=1&page_size=10'),
+    ])
+  } catch {
+    // 任一端点失败都保留上一轮的仓库/料车数据，不清空：
+    // 清空会渲染成"暂无仓库数据"，等于把网络故障说成没有仓库。
+    return
+  }
   trolleys.value = tRes.data?.items || []
-  warehouses.value = whRes.data?.items || []
+  // /warehouses 同样是裸数组：早期按 .items 读导致仓库列表恒为空、
+  // warehouse 为 null，网格整块不渲染。两种形状都兼容。
+  warehouses.value = whRes.data?.items || whRes.data || []
   if (warehouses.value.length && !selectedId.value) {
     selectedId.value = warehouses.value[0].id
     warehouse.value = warehouses.value[0]
@@ -220,6 +382,8 @@ async function load() {
 onMounted(() => {
   timer = setInterval(() => { clock.value = new Date().toLocaleTimeString('zh-CN', { hour12: false }); load() }, 20000)
   clock.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+  // 批号列表很少变，进场取一次即可；失败不影响其它数据。
+  void loadLots()
   load()
 })
 onUnmounted(() => clearInterval(timer))
@@ -245,4 +409,7 @@ onUnmounted(() => clearInterval(timer))
 /* 卡片标题沿用全站的"细线分隔"规则 */
 :deep(.n-card-header) { border-bottom:1px solid var(--line-soft); }
 :deep(.n-card-header__main) { font-family:var(--font-display); font-size:15px; font-weight:600; }
+
+/* 视图来源说明：必须比正文弱，但一直可见——数据缺口不能只写在汇报里 */
+.tab-note { font-size:12px; line-height:1.6; color:var(--steel); margin-bottom:8px; }
 </style>

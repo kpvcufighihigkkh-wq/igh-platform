@@ -126,7 +126,7 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 
 		// Warehouse
 		whSvc := service.NewWarehouseService(db)
-		whHandler := warehouse.NewHandler(whSvc)
+		whHandler := warehouse.NewHandler(whSvc, cfg.Archive.EventDays)
 		whHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "warehouse", c) })
 
 		// Packaging
