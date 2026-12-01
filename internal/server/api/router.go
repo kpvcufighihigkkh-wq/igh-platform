@@ -9,6 +9,7 @@ import (
 	"github.com/igh-platform/igh-platform/internal/server/api/device"
 	edgemgmt "github.com/igh-platform/igh-platform/internal/server/api/edge"
 	"github.com/igh-platform/igh-platform/internal/server/api/erp"
+	"github.com/igh-platform/igh-platform/internal/server/api/integration"
 	"github.com/igh-platform/igh-platform/internal/server/api/label"
 	"github.com/igh-platform/igh-platform/internal/server/api/maintenance"
 	"github.com/igh-platform/igh-platform/internal/server/api/order"
@@ -33,7 +34,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *database.FailoverPool, dispatcher *eventbus.Dispatcher, haManager *ha.Manager, erpSvc *service.ERPService, archiver *archive.Service) *gin.Engine {
+func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *database.FailoverPool, dispatcher *eventbus.Dispatcher, haManager *ha.Manager, erpSvc *service.ERPService, archiver *archive.Service, integrationCfg service.IntegrationConfig) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery(), middleware.Logger(), middleware.Metrics())
@@ -83,6 +84,12 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 		edge.GET("/release/download/:version", handleReleaseDownload(relSvc))
 		registerEdgeSyncRoutes(edge, db)
 	}
+
+	// ERP 对外只读拉取 API。
+	//
+	// 独立路由组 + 独立凭证：不复用边端 X-API-Key，也不复用 JWTAuth
+	// （后者对无 token 的 GET 直接放行）。未启用时整组不注册（404）。
+	integration.Mount(v1, db, integrationCfg)
 
 	// Management (JWT)
 	mgmt := v1.Group("", middleware.JWTAuth())
@@ -185,7 +192,6 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 
 	return r
 }
-
 func handleModules(cfg *config.ProjectConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.JSON(200, gin.H{"code": 0, "data": cfg.Modules})

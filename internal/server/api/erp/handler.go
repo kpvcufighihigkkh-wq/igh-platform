@@ -26,6 +26,11 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, mw ...gin.HandlerFunc) {
 
 func (h *Handler) status(c *gin.Context) {
 	data := gin.H{"enabled": h.svc.IsEnabled()}
+	// 推送通道已废弃：现场只应使用 /api/v1/integration/v1 的只读拉取。
+	// 在状态接口里显式标注，管理页据此显示横幅，避免继续按"要写客户库"理解。
+	data["deprecated"] = true
+	data["deprecated_note"] = "ERP 推送已废弃，仅保留只读拉取 API（/api/v1/integration/v1）"
+	data["mode"] = h.svc.Mode()
 	// 计数取不到时保持零值而不是整页 500：ERP 页面仍应能打开，
 	// 让现场看到「已启用但统计不可用」比一个打不开的页面好判断。
 	if stats, err := h.svc.QueueStats(); err == nil {

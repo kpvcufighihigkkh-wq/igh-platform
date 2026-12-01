@@ -78,6 +78,33 @@ func AutoMigrate(db *gorm.DB) error {
 	return ensureDoffingUniqueIndex(db)
 }
 
+// EnsureIntegrationIndexes 为对外增量 API 补复合索引。
+//
+// 只加索引、不加业务列/表：游标固定按 (水位, id) ASC 排序，
+// 没有复合索引时 PostgreSQL 会对每页做一次全表排序，数据一多就明显变慢。
+//
+// lots/bobbins 的水位是 updated_at（会被更新推进），
+// doffings/pallets 的水位是 created_at（当前代码只插入、无状态流转）。
+// 后者若将来新增更新路径，必须改回 updated_at，否则增量会漏。
+//
+// 只在 integration.enabled=true 时调用：没开通的现场不需要多付
+// 建索引的启动锁表成本。IF NOT EXISTS 保证重复启动安全。
+func EnsureIntegrationIndexes(db *gorm.DB) error {
+	stmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_lots_updated_id ON lots (updated_at, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_bobbins_updated_id ON bobbins (updated_at, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_doffings_created_id ON doffings (created_at, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_pallets_created_id ON pallets (created_at, id)`,
+	}
+	for _, stmt := range stmts {
+		if err := db.Exec(stmt).Error; err != nil {
+			logger.L.Errorw("创建集成 API 索引失败", "sql", stmt, "error", err)
+			return err
+		}
+	}
+	return nil
+}
+
 // ensureDoffingUniqueIndex 校正 uk_doffing，确保它包含 end_time。
 //
 // 为什么要单独做：GORM 的 AutoMigrate 只在索引不存在时创建，

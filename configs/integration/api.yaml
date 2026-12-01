@@ -1,0 +1,26 @@
+# ERP 对外只读集成 API 配置（V5）
+#
+# 这里配的是"客户来拉数据"的凭证与开关，与 erp/integration.yaml（旧的
+# push_only 写客户库配置，已废弃）完全独立。两套东西的凭据、语义、生命周期
+# 都不同，混在一起迟早会被现场改串。
+#
+# 默认关闭。关闭时 /api/v1/integration/v1 整组不注册（访问 404）。
+enabled: false
+
+# 每个 key 只存 SHA-256 十六进制摘要（64 字符），绝不存明文。
+# 生成方式：
+#   go run ./cmd/apikeygen -name erp-prod -scopes meta,lots,doffings,bobbins,pallets,trolleys
+#
+# 请求时二选一：
+#   Authorization: Bearer <key>
+#   X-API-Key: <key>
+#
+# 不支持 ?token= 查询参数：凭证写进 URL 会进浏览器历史、代理日志和监控系统。
+#
+# scope 按资源校验，越权返回 403；未列出的资源一律不可访问（默认拒绝）。
+# 可用 scope：meta / lots / doffings / bobbins / pallets / trolleys
+keys: []
+#  - name: "erp-prod"
+#    key_sha256: "<把 cmd/apikeygen 输出的 sha256 粘到这里>"
+#    scopes: [meta, lots, doffings, bobbins, pallets, trolleys]
+#    enabled: true

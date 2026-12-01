@@ -73,8 +73,41 @@ func main() {
 	// 对方改表结构时只改配置，不用改代码重新发版。
 	erpSvc.SetMappings(service.LoadMappings(config.ConfigDir()))
 
+	// ERP 对外只读 API（客户来拉，我们不写客户库）。
+	//
+	// 必须在启动前把互斥关系校验掉：配置组合错误（集成 + 归档硬删、
+	// 集成 + 旧推送）的后果是静默漏数据或双写，运行时告警没人会看。
+	integCfg := service.LoadIntegrationConfig(config.ConfigDir())
+	if err := service.ValidateStartupGates(service.StartupGateInput{
+		IntegrationEnabled: integCfg.Enabled,
+		ERPMode:            erpSvc.Mode(),
+		ArchiveEnabled:     cfg.Archive.Enabled,
+		ArchiveDryRun:      cfg.Archive.Defaults().DryRun,
+		LegacyPushEnv:      os.Getenv(service.LegacyPushEnvVar),
+	}); err != nil {
+		log.Fatalf("启动校验失败: %v", err)
+	}
+	if integCfg.Enabled {
+		// 增量接口依赖 (updated_at,id)/(created_at,id) 复合索引；
+		// 只在启用时创建，避免没开通的现场白白在启动时锁表。
+		if err := database.EnsureIntegrationIndexes(db); err != nil {
+			log.Fatalf("创建集成 API 索引失败: %v", err)
+		}
+	}
+
+	// 旧推送模式保留代码但已废弃：现场不应该再以为需要写客户库。
+	logger.L.Infow("ERP 推送通道已废弃：客户改为主动拉取 /api/v1/integration/v1；"+
+		"下一大版本将删除 push 代码", "mode", erpSvc.Mode(), "legacy_env", service.LegacyPushEnvVar)
+	if erpSvc.Mode() != service.ModeDisabled {
+		logger.L.Warnw("ERP 推送仍在配置中启用，仅作为临时回滚手段，请尽快改为只读拉取",
+			"mode", erpSvc.Mode())
+	}
+
 	// 后台推送。disabled 时不启动，POST /erp/process 也会在 IsEnabled 处早退，
 	// 队列完全不动——现场靠这一条用配置彻底关掉 ERP 集成。
+	//
+	// 启动闸门已保证 integration.enabled=true 时 mode 必为 disabled，
+	// 因此不会出现"新拉取通道开着、旧推送还在跑"的组合。
 	if erpSvc.IsEnabled() {
 		go erpSvc.Run(context.Background())
 	}
@@ -101,7 +134,7 @@ func main() {
 		logger.L.Info("数据归档未启用（archive.enabled=false）")
 	}
 
-	router := api.NewRouter(cfg, hub, db, dbPool, dispatcher, haManager, erpSvc, archiver)
+	router := api.NewRouter(cfg, hub, db, dbPool, dispatcher, haManager, erpSvc, archiver, integCfg)
 	addr := fmt.Sprintf(":%d", cfg.Server.HTTPPort)
 	if err := router.Run(addr); err != nil {
 		log.Fatalf("server failed: %v", err)

@@ -1,5 +1,11 @@
 <template>
   <div>
+    <!-- 推送通道已废弃：现场应按“客户来拉”理解，不再维护写客户库的映射与凭据。
+         横幅文案来自后端 /erp/status 的 deprecated_note，避免前端硬编码版本信息。 -->
+    <n-alert v-if="stats.deprecated" type="warning" class="deprecated-banner" :bordered="false">
+      {{ stats.deprecated_note || 'ERP 推送已废弃，仅保留只读拉取 API' }}
+    </n-alert>
+
     <section class="kpi-row">
       <div class="kpi">
         <span class="kpi-label">队列总数</span>
@@ -29,7 +35,13 @@ import { NTag } from 'naive-ui'
 import http from '../../api/http'
 import { tStatus, formatTime } from '../../utils/status'
 
-const stats = ref({ total: 0, pending: 0, failed: 0 })
+const stats = ref({
+  total: 0,
+  pending: 0,
+  failed: 0,
+  deprecated: false,
+  deprecated_note: '',
+})
 const queue = ref<any[]>([])
 
 // 字段名与后端 model.ERPSyncQueue 的 JSON tag 对齐：
@@ -69,7 +81,13 @@ async function load() {
       http.get('/erp/status'),
       http.get('/erp/queue?page=1&page_size=50'),
     ])
-    stats.value = sRes.data || { total: 0, pending: 0, failed: 0 }
+    stats.value = sRes.data || {
+      total: 0,
+      pending: 0,
+      failed: 0,
+      deprecated: false,
+      deprecated_note: '',
+    }
     queue.value = qRes.data?.items || []
   } catch {}
 }
@@ -83,6 +101,7 @@ onMounted(load)
 </script>
 
 <style scoped>
+.deprecated-banner { margin-bottom: 16px; }
 .kpi-row {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
