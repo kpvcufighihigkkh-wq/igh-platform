@@ -2,6 +2,7 @@ package sorting
 
 import (
 	"net/http"
+	"sort"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -265,14 +266,51 @@ func (h *handler) computeFinalGrade(bobbinID int64) error {
 		Update("final_grade", worst).Error
 }
 
+// evaluateWeightGrade 按称重规则给丝饼定等（与中心 SetWeighingResult 同一口径）。
+//
+// 规则语义是「区间对应等级」：重量落在哪条区间就取那条等级的等级；
+// 同一批次常配嵌套窗口，必须由窄到宽匹配，否则宽窗口会架空窄窗口；
+// 全部区间之外判最低等级 A，不能返回 pass——出规格的丝饼不能当良品。
+// 批次规则优先，无批次规则时回退全局规则（lot_id IS NULL）。
+// 旧实现方向相反：重量越出区间才取该规则等级，3.35kg 会被 AAA 规则误判。
 func (h *handler) evaluateWeightGrade(lotID int64, weight float64) string {
 	var rules []model.WeighingRule
-	h.db.Where("lot_id = ? OR lot_id IS NULL", lotID).Order("lot_id DESC NULLS LAST").Find(&rules)
+	if err := h.db.Where("lot_id = ?", lotID).Find(&rules).Error; err != nil || len(rules) == 0 {
+		var global []model.WeighingRule
+		if err := h.db.Where("lot_id IS NULL").Find(&global).Error; err != nil {
+			return "pass"
+		}
+		rules = global
+	}
+	return matchWeightGrade(rules, weight)
+}
 
-	for _, r := range rules {
-		if weight < r.MinWeight || weight > r.MaxWeight {
+// matchWeightGrade 按区间宽度升序匹配，同宽时等级更好者优先，
+// 保证结果不依赖数据库返回顺序；无规则时返回 pass。
+func matchWeightGrade(rules []model.WeighingRule, weight float64) string {
+	if len(rules) == 0 {
+		return "pass"
+	}
+	sorted := make([]model.WeighingRule, len(rules))
+	copy(sorted, rules)
+	rankOf := func(code string) int {
+		if r, ok := gradeRank[code]; ok {
+			return r
+		}
+		return len(gradeRank) + 1
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		wi := sorted[i].MaxWeight - sorted[i].MinWeight
+		wj := sorted[j].MaxWeight - sorted[j].MinWeight
+		if wi != wj {
+			return wi < wj
+		}
+		return rankOf(sorted[i].GradeCode) < rankOf(sorted[j].GradeCode)
+	})
+	for _, r := range sorted {
+		if weight >= r.MinWeight && weight <= r.MaxWeight {
 			return r.GradeCode
 		}
 	}
-	return "pass"
+	return "A"
 }

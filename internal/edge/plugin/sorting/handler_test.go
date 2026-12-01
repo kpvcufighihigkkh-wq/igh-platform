@@ -8,8 +8,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/igh-platform/igh-platform/internal/shared/logger"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"gorm.io/gorm"
@@ -109,7 +109,8 @@ func TestComputeFinalGrade_EmptySorting_Noop(t *testing.T) {
 	}
 }
 
-func TestEvaluateWeightGrade_Pass(t *testing.T) {
+// 落在规则区间内就取该规则的等级（区间语义，旧用例固化的反向行为已废弃）。
+func TestEvaluateWeightGrade_InRangeTakesRuleGrade(t *testing.T) {
 	db := testDB(t)
 	h := &handler{db: db}
 
@@ -117,12 +118,13 @@ func TestEvaluateWeightGrade_Pass(t *testing.T) {
 	db.Create(&model.WeighingRule{ID: 1, LotID: &lotID, MinWeight: 100, MaxWeight: 200, GradeCode: "A"})
 
 	grade := h.evaluateWeightGrade(1, 150)
-	if grade != "pass" {
-		t.Fatalf("expected pass for weight in range, got %q", grade)
+	if grade != "A" {
+		t.Fatalf("expected A for weight in range, got %q", grade)
 	}
 }
 
-func TestEvaluateWeightGrade_OutOfRange(t *testing.T) {
+// 越出所有区间判最低等级 A，不能沿用规则的等级（旧实现正是反的）。
+func TestEvaluateWeightGrade_OutOfRangeIsDefect(t *testing.T) {
 	db := testDB(t)
 	h := &handler{db: db}
 
@@ -130,8 +132,8 @@ func TestEvaluateWeightGrade_OutOfRange(t *testing.T) {
 	db.Create(&model.WeighingRule{ID: 1, LotID: &lotID, MinWeight: 100, MaxWeight: 200, GradeCode: "A1"})
 
 	grade := h.evaluateWeightGrade(1, 250)
-	if grade != "A1" {
-		t.Fatalf("expected A1 for weight > max, got %q", grade)
+	if grade != "A" {
+		t.Fatalf("expected A for weight outside all bands, got %q", grade)
 	}
 }
 
@@ -292,6 +294,70 @@ func TestSetSorting_MultipleDefects(t *testing.T) {
 	db.First(&b, 30)
 	if b.DefectCode != "MAO,YOU" {
 		t.Errorf("defect_code = %q, want MAO,YOU", b.DefectCode)
+	}
+}
+
+// 称重规则是「区间对应等级」：落在哪个区间取哪个等级，区间越窄等级越高，
+// 全部区间之外判次品 A。旧实现方向相反，越出区间才取该规则等级。
+func TestEvaluateWeightGrade_BandsMapToGrades(t *testing.T) {
+	db := testDB(t)
+	h := &handler{db: db}
+
+	lotID := int64(1)
+	for _, r := range []model.WeighingRule{
+		{LotID: &lotID, GradeCode: "AAA", MinWeight: 3.15, MaxWeight: 3.25},
+		{LotID: &lotID, GradeCode: "AA", MinWeight: 3.10, MaxWeight: 3.30},
+		{LotID: &lotID, GradeCode: "A1", MinWeight: 3.00, MaxWeight: 3.40},
+	} {
+		if err := db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		weight float64
+		want   string
+	}{
+		{3.20, "AAA"},
+		{3.15, "AAA"},
+		{3.25, "AAA"},
+		{3.27, "AA"},
+		{3.35, "A1"},
+		{3.50, "A"},
+		{2.90, "A"},
+	}
+	for _, c := range cases {
+		if got := h.evaluateWeightGrade(lotID, c.weight); got != c.want {
+			t.Errorf("weight %.2f: got %q, want %q", c.weight, got, c.want)
+		}
+	}
+}
+
+// 批次规则优先于全局规则；没有规则时不判等。
+func TestEvaluateWeightGrade_LotRulesOverrideGlobal(t *testing.T) {
+	db := testDB(t)
+	h := &handler{db: db}
+
+	if err := db.Create(&model.WeighingRule{
+		GradeCode: "AAA", MinWeight: 3.00, MaxWeight: 4.00,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	lotID := int64(2)
+	if err := db.Create(&model.WeighingRule{
+		LotID: &lotID, GradeCode: "AA", MinWeight: 3.10, MaxWeight: 3.30,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if got := h.evaluateWeightGrade(lotID, 3.20); got != "AA" {
+		t.Errorf("有批次规则时应取 AA，got %q", got)
+	}
+	if got := h.evaluateWeightGrade(99, 3.20); got != "AAA" {
+		t.Errorf("无批次规则时应回退全局 AAA，got %q", got)
+	}
+	if got := h.evaluateWeightGrade(99, 5.00); got != "A" {
+		t.Errorf("全局规则之外应判 A，got %q", got)
 	}
 }
 
