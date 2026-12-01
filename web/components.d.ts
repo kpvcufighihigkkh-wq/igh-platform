@@ -12,6 +12,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     DevicePanel: typeof import('./src/components/device/DevicePanel.vue')['default']
+    EdgeConfigBanner: typeof import('./src/components/EdgeConfigBanner.vue')['default']
     EdgeStatus: typeof import('./src/components/EdgeStatus.vue')['default']
     LoginModal: typeof import('./src/components/LoginModal.vue')['default']
     ModuleAlert: typeof import('./src/components/ModuleAlert.vue')['default']

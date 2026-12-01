@@ -57,9 +57,6 @@
           <n-tab-pane name="plc" :tab="`PLC 点表 (${doc.plc?.length || 0})`">
             <n-space style="margin-bottom:12px">
               <n-button size="small" @click="addDevice">添加设备</n-button>
-              <n-button size="small" @click="addDeviceFrom(selected.plc_device)" v-if="selected.plc_device">
-                按线路绑定初始化
-              </n-button>
             </n-space>
 
             <div class="device-list">
@@ -165,6 +162,26 @@
           </n-space>
         </template>
 
+        <!-- 双胞胎布局只读：偏移写错会把左右两侧数据读串，必须走完整导入流程 -->
+        <n-alert v-if="editTwin" type="info" :bordered="false" style="margin-bottom:12px">
+          <div class="twin-title">双胞胎布局（只读，不在本页修改）</div>
+          <n-space :size="18" align="center" style="margin-top:4px">
+            <span class="hint">UDT <b class="mono">{{ editTwin?.udt_size }}</b> 字节</span>
+            <span class="hint">步长 <b class="mono">{{ editTwin?.stride }}</b></span>
+            <span class="hint">机位 <b class="mono">{{ editTwin?.count }}</b></span>
+            <span v-if="editTwin?.sides" class="hint">
+              左/右偏移
+              <b class="mono">{{ editTwin?.sides?.left }}</b> /
+              <b class="mono">{{ editTwin?.sides?.right }}</b>
+            </span>
+            <n-tag v-else size="small" :bordered="false">单面锭位</n-tag>
+          </n-space>
+        </n-alert>
+        <div v-if="editDevice" class="hint" style="margin-bottom:10px">
+          该设备的 read_blocks（{{ editDevice.read_blocks?.length || 0 }} 块）与
+          handshake（{{ editDevice.handshake?.length || 0 }} 步）不在本页编辑，保存时原样回传。
+        </div>
+
         <div v-for="(g, gi) in editDevice?.poll_groups" :key="gi" class="device-card">
           <div class="device-head">
             <n-space align="center" :size="10">
@@ -195,8 +212,18 @@
               <n-input-number v-model:value="g.interval_ms" size="small" :min="100" :step="100" style="width:100%" /></n-form-item></n-gi>
           </n-grid>
 
-          <n-space style="margin:6px 0">
+          <!-- 越界只提示不拦截：后端校验才是最终依据，前端提前指出可疑字段 -->
+          <n-alert v-if="outOfRange(g).length" type="warning" :bordered="false" style="margin:6px 0">
+            字段超出 UDT {{ editTwin?.udt_size }} 字节：
+            <span class="mono">{{ outOfRange(g).map((p: any) => p.name || '(未命名)').join('、') }}</span>
+            。保存后中心/边端仍会再校验，请核对偏移与类型。
+          </n-alert>
+
+          <n-space style="margin:6px 0" align="center">
             <n-button size="tiny" @click="addPoint(g)">添加字段</n-button>
+            <span class="hint">
+              绝对地址 = 起始 + 偏移；重复布局的第 i 个机位还需 + (i-1)×步长 + 侧别偏移。
+            </span>
           </n-space>
           <n-data-table :columns="pointCols(g)" :data="g.points || []" size="small" :bordered="false" max-height="300" />
         </div>
@@ -212,9 +239,18 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, h } from 'vue'
+import { ref, reactive, computed, onMounted, h } from 'vue'
 import { NInput, NInputNumber, NSelect, NButton, useMessage } from 'naive-ui'
 import http from '../../api/http'
+import {
+  buildPayload as buildSitePayload,
+  normalizeDevice,
+  normalizeLoading,
+  normalizeHeads,
+  pointAbsoluteOffset,
+  outOfUdtPoints,
+  twinSummary,
+} from './siteConfigPayload'
 
 const msg = useMessage()
 
@@ -228,6 +264,8 @@ const okTip = ref('')
 
 const showPoints = ref(false)
 const editDevice = ref<any>(null)
+// 原始文档用作保存时的底座：pallets 等本页不编辑的部分原样回传
+const rawDoc = ref<any>(null)
 
 // 与后端 siteconfig.Document 一一对应
 const doc = reactive<any>({
@@ -257,12 +295,13 @@ async function selectNode(n: any) {
   try {
     const res: any = await http.get(`/edge-nodes/${n.code}/site-config`)
     const d = res.data
+    rawDoc.value = d || null
     if (d) {
       doc.version = d.version || 0
       doc.remark = d.remark || ''
       doc.plc = (d.plc || []).map(normalizeDevice)
       doc.loading = normalizeLoading(d.loading)
-      doc.heads = { head_maps: (d.heads?.head_maps || []).map((m: any) => ({ ...m, entries: m.entries || [] })) }
+      doc.heads = normalizeHeads(d.heads)
     } else {
       doc.version = 0
       doc.remark = ''
@@ -275,56 +314,11 @@ async function selectNode(n: any) {
   }
 }
 
-// 后端 JSON 里 repeat 可能缺失，补成可编辑结构
-function normalizeDevice(d: any) {
-  const dev = { ...d }
-  dev.poll_groups = (dev.poll_groups || []).map((g: any) => {
-    const repeat = g.repeat || { count: 0, stride: 0, sides: null }
-    const sides = repeat.sides || { left: { offset: 0 }, right: { offset: 0 } }
-    return {
-      ...g,
-      interval_ms: g.interval_ms || 500,
-      start: g.start || 0,
-      repeat: {
-        count: repeat.count || 0,
-        stride: repeat.stride || 0,
-        sides,
-      },
-      points: g.points || [],
-      // 单面锭位：sides 为 null
-      _single: repeat.sides == null,
-    }
-  })
-  return dev
-}
-
-function normalizeLoading(l: any) {
-  if (!l) return { capacity: 24, patterns: [] }
-  return {
-    capacity: l.capacity || 24,
-    patterns: (l.patterns || []).map((p: any) => ({ code: p.code, map: p.map || [] })),
-  }
-}
-
 // ---- PLC ----
 function addDevice() {
   doc.plc.push(normalizeDevice({
     code: '', model: '', host: '', port: 102, rack: 0, slot: 1, protocol: 's7',
     poll_groups: [],
-  }))
-}
-
-function addDeviceFrom(code: string) {
-  if (!code) return
-  const exist = doc.plc.find((d: any) => d.code === code)
-  if (exist) {
-    msg.warning(`设备 ${code} 已存在`)
-    return
-  }
-  const found = nodes.value.find((n: any) => n.code === selected.value?.code)
-  doc.plc.push(normalizeDevice({
-    code, model: found?.type || 'tmt_winder', host: '', port: 102, rack: 0, slot: 1,
-    protocol: 's7', poll_groups: [],
   }))
 }
 
@@ -335,10 +329,11 @@ function openPoints(di: number) {
 
 function addPollGroup() {
   if (!editDevice.value) return
+  // 有 twin 的设备才默认双面；否则按单面写入，避免凭空把同一块读两遍
   editDevice.value.poll_groups.push({
     name: 'winder_data', interval_ms: 500, db: 0, start: 0, length: 0,
     repeat: { count: 0, stride: 0, sides: { left: { offset: 0 }, right: { offset: 0 } } },
-    points: [], _single: false,
+    points: [], _single: !editDevice.value.twin, _hadRepeat: false,
   })
 }
 
@@ -346,23 +341,36 @@ function addPoint(g: any) {
   g.points.push({ name: '', offset: 0, type: 'uint16', length: 0, direction: 'read' })
 }
 
+// twin 摘要只读展示；没有 twin 的设备为 null
+const editTwin = computed(() => twinSummary(editDevice.value?.twin ?? null))
+
+// 前端越界提示，最终仍以中心/边端后端校验为准
+function outOfRange(g: any) {
+  return outOfUdtPoints(g, editTwin.value?.udt_size || 0)
+}
+
 const pointCols = (g: any) => [
   {
-    title: '字段名', key: 'name', width: 260,
+    title: '字段名', key: 'name', width: 240,
     render: (row: any) => h(NInput, {
       value: row.name, size: 'small',
       'onUpdate:value': (v: string) => { row.name = v },
     }),
   },
   {
-    title: '偏移', key: 'offset', width: 100,
+    title: '偏移', key: 'offset', width: 90,
     render: (row: any) => h(NInputNumber, {
       value: row.offset, size: 'small', min: 0,
       'onUpdate:value': (v: number | null) => { row.offset = v ?? 0 },
     }),
   },
   {
-    title: '类型', key: 'type', width: 130,
+    title: '绝对地址', key: 'abs', width: 96,
+    // 只读派生列：现场核对 PLC 地址时不必自己心算
+    render: (row: any) => h('span', { class: 'mono' }, String(pointAbsoluteOffset(g, row))),
+  },
+  {
+    title: '类型', key: 'type', width: 120,
     render: (row: any) => h(NSelect, {
       value: row.type, size: 'small',
       options: ['bool', 'uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'float32', 'float64', 'string']
@@ -371,21 +379,29 @@ const pointCols = (g: any) => [
     }),
   },
   {
-    title: '字节长度', key: 'length', width: 110,
+    title: '方向', key: 'direction', width: 100,
+    render: (row: any) => h(NSelect, {
+      value: row.direction || 'read', size: 'small',
+      options: [{ label: 'read', value: 'read' }, { label: 'write', value: 'write' }],
+      'onUpdate:value': (v: string) => { row.direction = v },
+    }),
+  },
+  {
+    title: '字节长度', key: 'length', width: 100,
     render: (row: any) => h(NInputNumber, {
       value: row.length, size: 'small', min: 0,
       'onUpdate:value': (v: number | null) => { row.length = v ?? 0 },
     }),
   },
   {
-    title: '位号', key: 'bit', width: 80,
+    title: '位号', key: 'bit', width: 76,
     render: (row: any) => h(NInputNumber, {
       value: row.bit, size: 'small', min: 0,
       'onUpdate:value': (v: number | null) => { row.bit = v ?? 0 },
     }),
   },
   {
-    title: '', key: 'op', width: 60,
+    title: '', key: 'op', width: 56,
     render: (row: any) => h(NButton, {
       size: 'tiny', text: true, type: 'error',
       onClick: () => { g.points.splice(g.points.indexOf(row), 1) },
@@ -474,36 +490,10 @@ function fillHeadMap(m: any) {
 }
 
 // ---- 保存 ----
-// 组装为后端文档：去掉前端辅助字段 _single，并把单面锭位的 sides 置为 null
+// 以原始文档为底座组装请求体：read_blocks / handshake / twin / pallets
+// 以及本页不认识的字段都原样回传，只覆盖界面实际编辑过的部分。
 function buildPayload() {
-  const plc = doc.plc.map((d: any) => {
-    const dev: any = {
-      code: d.code, model: d.model, host: d.host,
-      port: d.port, rack: d.rack, slot: d.slot, protocol: d.protocol || 's7',
-    }
-    const groups = (d.poll_groups || []).map((g: any) => {
-      const out: any = {
-        name: g.name, interval_ms: g.interval_ms, db: g.db,
-        start: g.start, length: g.length, points: g.points || [],
-      }
-      if (g.repeat && (g.repeat.count > 0 || g.repeat.stride > 0)) {
-        out.repeat = {
-          count: g.repeat.count, stride: g.repeat.stride,
-          sides: g._single ? null : g.repeat.sides,
-        }
-      }
-      return out
-    })
-    if (groups.length) dev.poll_groups = groups
-    return dev
-  })
-
-  return {
-    remark: doc.remark,
-    plc,
-    loading: doc.loading?.patterns?.length ? doc.loading : null,
-    heads: doc.heads?.head_maps?.length ? doc.heads : null,
-  }
+  return buildSitePayload(doc, rawDoc.value)
 }
 
 async function validateOnly() {
@@ -564,6 +554,8 @@ async function save() {
 .device-card { background: var(--plate); border: 1px solid var(--line); border-radius: 2px; padding: 12px; margin-bottom: 10px; }
 .device-head { display: flex; justify-content: space-between; align-items: center; }
 .device-code { font-family: var(--font-mono); font-weight: 600; font-size: 13px; }
+.mono { font-family: var(--font-mono); font-size: 12px; }
+.twin-title { font-size: 12px; font-weight: 600; color: var(--graphite); }
 .device-host { color: var(--steel); font-size: 12px; }
 .hint { color: var(--steel); font-size: 12px; }
 .problems { margin: 6px 0 0 18px; padding: 0; }

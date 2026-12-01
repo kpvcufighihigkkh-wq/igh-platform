@@ -2,6 +2,9 @@
   <n-config-provider :theme-overrides="themeOverrides">
     <n-message-provider>
       <n-notification-provider>
+        <!-- 只有边端二进制注入 window.__IGH_EDGE__ 后才会渲染，
+             中心管理端不受影响（组件内部自行判断标记） -->
+        <EdgeConfigBanner />
         <router-view />
       </n-notification-provider>
     </n-message-provider>
@@ -10,6 +13,7 @@
 
 <script setup lang="ts">
 import type { GlobalThemeOverrides } from 'naive-ui'
+import EdgeConfigBanner from './components/EdgeConfigBanner.vue'
 
 // IGH 工业主题：暖白工作面 + 石墨结构 + 品牌红作信号色。
 // 边端离线运行，字体只用系统内置字体族，不加载网络字体。
