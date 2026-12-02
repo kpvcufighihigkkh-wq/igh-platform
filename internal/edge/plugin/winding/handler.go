@@ -1,6 +1,8 @@
 package winding
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -217,24 +219,61 @@ func (h *handler) loadTrolley(c *gin.Context) {
 	// 本地建车 + outbox 入队同一事务：现场看到的"已装车"必须和中心
 	// 收到的装车事实一致，不能一半成一半不成。
 	err := h.db.Transaction(func(tx *gorm.DB) error {
-		trolley = model.Trolley{
-			Number:      req.Number,
-			RFID:        req.RFID,
-			LotID:       &req.LotID,
-			DoffingIDs:  req.DoffingIDs,
-			LoadingTime: now,
-			LineID:      req.LineID,
-			Status:      "loaded",
-			CreatedAt:   now,
-		}
-		if err := tx.Create(&trolley).Error; err != nil {
-			return err
-		}
-
 		ids, err := parseDoffingIDs(req.DoffingIDs)
 		if err != nil {
 			return err
 		}
+
+		// 同车号二次装车并入已有车：与中心 LoadTrolley 同一套口径，
+		// 列表里不会出现两行同一辆车，现场看到的"当前装载"才是完整的。
+		existing, err := findLocalTrolley(tx, req.Number, req.RFID)
+		if err != nil {
+			return err
+		}
+		if existing == nil {
+			trolley = model.Trolley{
+				Number:      req.Number,
+				RFID:        req.RFID,
+				LotID:       &req.LotID,
+				DoffingIDs:  req.DoffingIDs,
+				LoadingTime: now,
+				LineID:      req.LineID,
+				Status:      "loaded",
+				CreatedAt:   now,
+			}
+			if err := tx.Create(&trolley).Error; err != nil {
+				return err
+			}
+		} else {
+			merged, err := mergeLocalDoffingIDs(existing.DoffingIDs, ids)
+			if err != nil {
+				return err
+			}
+			updates := map[string]any{
+				"number":       req.Number,
+				"lot_id":       req.LotID,
+				"line_id":      req.LineID,
+				"doffing_ids":  merged,
+				"loading_time": now,
+				"status":       "loaded",
+			}
+			// 本次没扫到卡时保留原绑定，不因一次无卡装载解绑。
+			if req.RFID != "" {
+				updates["rf_id"] = req.RFID
+			}
+			if err := tx.Model(&model.Trolley{}).Where("id = ?", existing.ID).
+				Updates(updates).Error; err != nil {
+				return err
+			}
+			existing.Number = req.Number
+			existing.LotID = &req.LotID
+			existing.LineID = req.LineID
+			existing.DoffingIDs = merged
+			existing.LoadingTime = now
+			existing.Status = "loaded"
+			trolley = *existing
+		}
+
 		opDoffings := make([]map[string]any, 0, len(ids))
 		var lineID, lotID int64
 		for _, id := range ids {
@@ -280,6 +319,12 @@ func (h *handler) loadTrolley(c *gin.Context) {
 			})
 	})
 	if err != nil {
+		// 车号与 RFID 指向不同车是现场可核对的输入冲突，
+		// 与订单一端状态冲突同口径返回 409，而不是让现场以为服务坏了。
+		if errors.Is(err, errTrolleyIdentityConflict) {
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
@@ -305,6 +350,90 @@ func parseDoffingIDs(raw string) ([]int64, error) {
 		return nil, fmt.Errorf("doffing_ids 为空")
 	}
 	return ids, nil
+}
+
+// errTrolleyIdentityConflict 表示车号与 RFID 指向了不同的车。
+//
+// 同车号二次装车允许并入（见 loadTrolley），但两个身份字段互相矛盾时
+// 无法判断以谁为准，只能交现场核对——擅自合并会把两辆车的事混到一起。
+var errTrolleyIdentityConflict = errors.New("车号与 RFID 指向不同的料车")
+
+// findLocalTrolley 定位本地要并入的车，规则与中心 LoadTrolley 一致：
+// RFID 优先，车号兜底；两者矛盾即冲突。
+func findLocalTrolley(tx *gorm.DB, number int, rfid string) (*model.Trolley, error) {
+	var byNumber model.Trolley
+	err := tx.Where("number = ?", number).Order("id DESC").First(&byNumber).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	numberFound := err == nil
+
+	// 列名是 rf_id（GORM 把字段 RFID 转成 rf_id），写成 rfid 会静默查空。
+	if rfid != "" {
+		var byRFID model.Trolley
+		err := tx.Where("rf_id = ?", rfid).Order("id DESC").First(&byRFID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+		if err == nil {
+			if byRFID.Number != number {
+				return nil, errTrolleyIdentityConflict
+			}
+			return &byRFID, nil
+		}
+		if numberFound && byNumber.RFID != "" {
+			return nil, errTrolleyIdentityConflict
+		}
+	}
+	if numberFound {
+		return &byNumber, nil
+	}
+	return nil, nil
+}
+
+// mergeLocalDoffingIDs 把新落筒并入存量列表，去重且保持顺序。
+//
+// 本地 doffing_ids 历史上有两种写法：逗号串与 JSON 数组，都要认。
+// 解析失败直接报错回滚，绝不静默丢弃已有落筒。
+func mergeLocalDoffingIDs(existing string, incoming []int64) (string, error) {
+	old, err := parseLocalDoffingIDs(existing)
+	if err != nil {
+		return "", fmt.Errorf("本地 doffing_ids 内容损坏: %w", err)
+	}
+	seen := make(map[int64]struct{}, len(old)+len(incoming))
+	out := make([]int64, 0, len(old)+len(incoming))
+	out = append(out, old...)
+	for _, id := range old {
+		seen[id] = struct{}{}
+	}
+	for _, id := range incoming {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	parts := make([]string, len(out))
+	for i, id := range out {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ","), nil
+}
+
+// parseLocalDoffingIDs 兼容逗号串与 JSON 数组两种存量写法。
+func parseLocalDoffingIDs(raw string) ([]int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(raw, "[") {
+		var ids []int64
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+			return nil, err
+		}
+		return ids, nil
+	}
+	return parseDoffingIDs(raw)
 }
 
 // localLineCode 解析产线编码：优先请求里的 line_id，回退到落筒所属产线。

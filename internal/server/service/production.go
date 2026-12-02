@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -32,9 +33,9 @@ func (s *ProductionService) SetGeometry(g *SiteGeometry) {
 // --- Lots ---
 
 type CreateLotRequest struct {
-	Lot         model.Lot              `json:"lot"`
-	Weights     []model.LotWeight      `json:"weights"`
-	GradeRanges []model.LotGradeRange  `json:"grade_ranges"`
+	Lot         model.Lot             `json:"lot"`
+	Weights     []model.LotWeight     `json:"weights"`
+	GradeRanges []model.LotGradeRange `json:"grade_ranges"`
 }
 
 func (s *ProductionService) ListLots(status string, page, pageSize int) ([]model.Lot, int64, error) {
@@ -383,6 +384,12 @@ func (s *ProductionService) fillTrolleyRemain(trolleys []model.Trolley) error {
 	return nil
 }
 
+// ErrTrolleyIdentityConflict 表示车号与 RFID 指向了不同的车。
+//
+// 同车号二次装车允许叠加（见 LoadTrolley）；但两个身份字段互相矛盾时
+// 无法判断以谁为准——硬并会把两辆车的装卸事实混到一辆上，只能交人工核对。
+var ErrTrolleyIdentityConflict = errors.New("车号与 RFID 指向不同的料车")
+
 // LoadTrolley 装载一车：记录台车，并把锭的位置更新为"在台车上的哪个位置"。
 //
 // edgeCode 用于取该边端当前生效的装载位置查表；lineID 用于取线路的装载模式。
@@ -398,16 +405,14 @@ func (s *ProductionService) fillTrolleyRemain(trolleys []model.Trolley) error {
 //
 // 查表失败时仍然完成装载，只是不写 place，并把问题记进日志——
 // 一车没装上比位置算错要好处理得多。
+//
+// 同一辆车会被反复装：现场一趟装不完、卸完再装同批货都是常态。
+// 因此按车号（或 RFID）并入已有车：落筒取并集、刷新装载时间，
+// 不再建第二行——否则"这辆车现在装了什么"要看多行才能拼出来。
 func (s *ProductionService) LoadTrolley(edgeCode string, number int, rfid string, lotID, lineID int64, doffingIDs []int64) (*model.Trolley, error) {
-	idsJSON, _ := json.Marshal(doffingIDs)
-	trolley := &model.Trolley{
-		Number:      number,
-		RFID:        rfid,
-		LotID:       &lotID,
-		DoffingIDs:  string(idsJSON),
-		LoadingTime: time.Now(),
-		LineID:      &lineID,
-		Status:      "loaded",
+	idsJSON, err := json.Marshal(doffingIDs)
+	if err != nil {
+		return nil, err
 	}
 
 	// 装载位置查表 + 线路装载模式
@@ -445,9 +450,61 @@ func (s *ProductionService) LoadTrolley(edgeCode string, number int, rfid string
 		}
 	}
 
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(trolley).Error; err != nil {
+	var trolley *model.Trolley
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		existing, err := findTrolleyForLoad(tx, number, rfid)
+		if err != nil {
 			return err
+		}
+		now := time.Now()
+		if existing == nil {
+			trolley = &model.Trolley{
+				Number:      number,
+				RFID:        rfid,
+				LotID:       &lotID,
+				DoffingIDs:  string(idsJSON),
+				LoadingTime: now,
+				LineID:      &lineID,
+				Status:      "loaded",
+				CreatedAt:   now,
+			}
+			if err := tx.Create(trolley).Error; err != nil {
+				return err
+			}
+		} else {
+			// 并入同一辆车：落筒取并集、刷新装载时间。车的 lot/line 跟随
+			// 最新一趟；丝饼自身仍带 lot，追溯不依赖这个汇总列。
+			merged, err := mergeDoffingIDs(existing.DoffingIDs, doffingIDs)
+			if err != nil {
+				return err
+			}
+			mergedJSON, err := json.Marshal(merged)
+			if err != nil {
+				return err
+			}
+			updates := map[string]any{
+				"number":       number,
+				"lot_id":       lotID,
+				"line_id":      lineID,
+				"doffing_ids":  string(mergedJSON),
+				"loading_time": now,
+				"status":       "loaded",
+			}
+			// 空串表示本次没扫到卡：保留车上已绑定的卡，不因一次无卡装载解绑。
+			if rfid != "" {
+				updates["rf_id"] = rfid
+			}
+			if err := tx.Model(&model.Trolley{}).Where("id = ?", existing.ID).
+				Updates(updates).Error; err != nil {
+				return err
+			}
+			existing.Number = number
+			existing.LotID = &lotID
+			existing.LineID = &lineID
+			existing.DoffingIDs = string(mergedJSON)
+			existing.LoadingTime = now
+			existing.Status = "loaded"
+			trolley = existing
 		}
 
 		for i, doffID := range doffingIDs {
@@ -487,6 +544,70 @@ func (s *ProductionService) LoadTrolley(edgeCode string, number int, rfid string
 	})
 
 	return trolley, err
+}
+
+// findTrolleyForLoad 定位本次装车要并入的车。
+//
+// RFID 是车的物理身份，优先按它匹配；车号是人工抄写/键入的，可能笔误。
+// 两者命中不同行、或同一车号已绑定了别的卡，都属于身份冲突，交现场核对——
+// 擅自改写归属会让两辆车的装卸事实长期混在一起且无从发现。
+func findTrolleyForLoad(tx *gorm.DB, number int, rfid string) (*model.Trolley, error) {
+	var byNumber model.Trolley
+	err := tx.Where("number = ?", number).Order("id DESC").First(&byNumber).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	numberFound := err == nil
+
+	// 列名是 rf_id：GORM 把字段 RFID 转成 rf_id，写成 rfid 会让 SQL 报错
+	// （SQLite 忽略、PostgreSQL 中止事务），判重随之失效。
+	if rfid != "" {
+		var byRFID model.Trolley
+		err := tx.Where("rf_id = ?", rfid).Order("id DESC").First(&byRFID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+		if err == nil {
+			if byRFID.Number != number {
+				return nil, ErrTrolleyIdentityConflict
+			}
+			return &byRFID, nil
+		}
+		if numberFound && byNumber.RFID != "" {
+			return nil, ErrTrolleyIdentityConflict
+		}
+	}
+	if numberFound {
+		return &byNumber, nil
+	}
+	return nil, nil
+}
+
+// mergeDoffingIDs 把新落筒并入存量列表，保持首次出现顺序并去重。
+//
+// doffing_ids 是我们自己写的 JSON 列；解析失败说明数据被外部改坏，
+// 直接报错回滚，绝不能静默丢弃已有落筒——那会让历史装载凭空消失。
+func mergeDoffingIDs(existingJSON string, incoming []int64) ([]int64, error) {
+	var merged []int64
+	if existingJSON != "" {
+		if err := json.Unmarshal([]byte(existingJSON), &merged); err != nil {
+			return nil, fmt.Errorf("trolleys.doffing_ids 内容损坏: %w", err)
+		}
+	}
+	seen := make(map[int64]struct{}, len(merged)+len(incoming))
+	out := make([]int64, 0, len(merged)+len(incoming))
+	out = append(out, merged...)
+	for _, id := range merged {
+		seen[id] = struct{}{}
+	}
+	for _, id := range incoming {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // loadingPattern 从线路主数据里取装载模式（旧库 spinning_sides.loading_side）。

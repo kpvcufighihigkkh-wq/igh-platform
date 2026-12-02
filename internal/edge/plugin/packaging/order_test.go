@@ -32,7 +32,7 @@ func newPackingOrderTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { sqlDB.Close() })
 
 	if err := db.AutoMigrate(&model.Lot{}, &model.PackingOrder{}, &model.PickingOrder{},
-		&model.Pallet{}, &model.Bobbin{}, &outbox.Op{}); err != nil {
+		&model.Warehouse{}, &model.Pallet{}, &model.Bobbin{}, &outbox.Op{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -662,11 +662,60 @@ func orderStateRouter(db *gorm.DB, edgeID string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	h := &handler{db: db, edgeID: edgeID}
 	r := gin.New()
+	r.POST("/picking-orders", h.createPickingOrder)
 	r.PUT("/picking-orders/:id/start", h.startPickingOrder)
 	r.PUT("/picking-orders/:id/complete", h.completePickingOrder)
 	r.PUT("/packing-orders/:id/start", h.startPackingOrder)
 	r.PUT("/packing-orders/:id/complete", h.completePackingOrder)
 	return r
+}
+
+// 边端建拣选单：本地生成业务编码，并把建单事实随 outbox 上行。
+//
+// 没有编码，后续开工/完成就无法跨端对到同一张单；
+// payload 只带业务编码（lot_code/warehouse_code），绝不传本地自增 id。
+func TestCreatePickingOrder_GeneratesCodeAndEnqueues(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PICK", Status: "active"}
+	db.Create(&lot)
+	wh := model.Warehouse{Code: "WH-PICK", Name: "原料库"}
+	db.Create(&wh)
+	r := orderStateRouter(db, "edge-pick")
+
+	w := doJSON(t, r, http.MethodPost, "/picking-orders", map[string]any{
+		"lot_id": lot.ID, "warehouse_id": wh.ID, "grade_code": "AA", "quantity": 12,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("建单 status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		Data struct {
+			ID   int64   `json:"id"`
+			Code *string `json:"code"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败: %v", err)
+	}
+	if resp.Data.Code == nil || *resp.Data.Code == "" {
+		t.Fatalf("建单必须生成业务编码，响应 = %s", w.Body.String())
+	}
+
+	var op outbox.Op
+	if err := db.Where("event_type = ?", outbox.EventPickingOrderCreate).First(&op).Error; err != nil {
+		t.Fatalf("建单应产生上行 op: %v", err)
+	}
+	if op.BizKey != *resp.Data.Code || op.BizRev != 0 {
+		t.Fatalf("op = %+v, want biz_key=%s rev=0", op, *resp.Data.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	if payload["lot_code"] != lot.Code || payload["warehouse_code"] != wh.Code {
+		t.Fatalf("payload 应带业务编码而不是本地 id: %s", op.Payload)
+	}
 }
 
 // TestOrderStateConflict_Returns409 验证状态不符统一返回 409。
@@ -681,36 +730,62 @@ func TestOrderStateConflict_Returns409(t *testing.T) {
 	r := orderStateRouter(db, "edge-state")
 
 	t.Run("picking start twice", func(t *testing.T) {
-		po := model.PickingOrder{LotID: lot.ID, Status: "pending"}
+		code := "JK-STATE-PICK-START"
+		po := model.PickingOrder{Code: &code, LotID: lot.ID, Status: "pending"}
 		db.Create(&po)
 
 		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/start", po.ID), nil); w.Code != http.StatusOK {
 			t.Fatalf("首次开始 status = %d, body = %s", w.Code, w.Body.String())
 		}
+		var op outbox.Op
+		if err := db.Where("event_type = ? AND biz_key = ?", outbox.EventPickingOrderStart, code).First(&op).Error; err != nil {
+			t.Fatalf("开工应产生上行 op: %v", err)
+		}
 		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/start", po.ID), nil); w.Code != http.StatusConflict {
 			t.Fatalf("重复开始 status = %d, want 409, body = %s", w.Code, w.Body.String())
+		}
+		var n int64
+		db.Model(&outbox.Op{}).Where("event_type = ? AND biz_key = ?", outbox.EventPickingOrderStart, code).Count(&n)
+		if n != 1 {
+			t.Fatalf("重复开始不应重复入队，实际 %d 条", n)
 		}
 	})
 
 	t.Run("picking complete before start", func(t *testing.T) {
-		po := model.PickingOrder{LotID: lot.ID, Status: "pending"}
+		code := "JK-STATE-PICK-EARLY"
+		po := model.PickingOrder{Code: &code, LotID: lot.ID, Status: "pending"}
 		db.Create(&po)
 
 		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/complete", po.ID), nil); w.Code != http.StatusConflict {
 			t.Fatalf("pending 直接完成 status = %d, want 409, body = %s", w.Code, w.Body.String())
 		}
+		var n int64
+		db.Model(&outbox.Op{}).Where("event_type = ?", outbox.EventPickingOrderComplete).Count(&n)
+		if n != 0 {
+			t.Fatalf("状态冲突不应入队，实际 %d 条", n)
+		}
 	})
 
 	t.Run("picking complete twice", func(t *testing.T) {
-		po := model.PickingOrder{LotID: lot.ID, Status: "pending"}
+		code := "JK-STATE-PICK-DONE"
+		po := model.PickingOrder{Code: &code, LotID: lot.ID, Status: "pending"}
 		db.Create(&po)
 		doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/start", po.ID), nil)
 
 		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/complete", po.ID), nil); w.Code != http.StatusOK {
 			t.Fatalf("首次完成 status = %d, body = %s", w.Code, w.Body.String())
 		}
+		var op outbox.Op
+		if err := db.Where("event_type = ? AND biz_key = ?", outbox.EventPickingOrderComplete, code).First(&op).Error; err != nil {
+			t.Fatalf("完成应产生上行 op: %v", err)
+		}
 		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/complete", po.ID), nil); w.Code != http.StatusConflict {
 			t.Fatalf("重复完成 status = %d, want 409, body = %s", w.Code, w.Body.String())
+		}
+		var n int64
+		db.Model(&outbox.Op{}).Where("event_type = ? AND biz_key = ?", outbox.EventPickingOrderComplete, code).Count(&n)
+		if n != 1 {
+			t.Fatalf("重复完成不应重复入队，实际 %d 条", n)
 		}
 	})
 

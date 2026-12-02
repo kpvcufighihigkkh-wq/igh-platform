@@ -28,7 +28,7 @@ func opTestDB(t *testing.T) *gorm.DB {
 		&model.Lot{}, &model.Bobbin{}, &model.WeighingRule{},
 		&model.ProductionLine{}, &model.Doffing{}, &model.Trolley{},
 		&model.Pallet{}, &model.Warehouse{}, &model.WarehouseSlot{},
-		&model.PackingOrder{}, &model.PalletBobbin{}, &model.EdgeOp{},
+		&model.PackingOrder{}, &model.PickingOrder{}, &model.PalletBobbin{}, &model.EdgeOp{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -296,21 +296,64 @@ func TestProcessBatch_TrolleyLoad(t *testing.T) {
 	}
 }
 
-// 料车已存在属于状态冲突（trolleys 只允许新建）。
-func TestProcessBatch_TrolleyConflict(t *testing.T) {
+// 同车号二次装车是现场常态：第二趟装车应叠加到同一辆车上，
+// 而不是判冲突让操作工去中心手工处理。落筒合并、装载时间刷新，车仍然只有一辆。
+func TestProcessBatch_TrolleyLoadAccumulates(t *testing.T) {
 	db := opTestDB(t)
-	db.Create(&model.Trolley{Number: 7, RFID: "R7", Status: "loaded"})
+	line := model.ProductionLine{Code: "L01", StationType: "winding", Status: "running"}
+	db.Create(&line)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	first := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	second := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	df1 := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 5, LotID: lot.ID, EndTime: &first, BobbinCount: 1}
+	df2 := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 6, LotID: lot.ID, EndTime: &second, BobbinCount: 1}
+	db.Create(&df1)
+	db.Create(&df2)
+	db.Create(&model.Bobbin{ID: 1, Code: "B1", DoffingID: df1.ID, LotID: lot.ID, CurrentPosition: "winder", PlaceInWinder: 1})
+	db.Create(&model.Bobbin{ID: 2, Code: "B2", DoffingID: df2.ID, LotID: lot.ID, CurrentPosition: "winder", PlaceInWinder: 1})
+
+	// 第一趟已经把 df1 装到 7 号车上
+	idsJSON, _ := json.Marshal([]int64{df1.ID})
+	if err := db.Create(&model.Trolley{Number: 7, RFID: "R7", LotID: &lot.ID, LineID: &line.ID,
+		DoffingIDs: string(idsJSON), Status: "loaded"}).Error; err != nil {
+		t.Fatalf("seed trolley: %v", err)
+	}
+
 	svc := NewEdgeOpService(db)
 	res := svc.ProcessBatch("edge-1", []OpsInput{{
-		OpKey: "edge-1|trolley.load|trolley:7|123", EventType: "trolley.load",
-		BizKey: "trolley:7", BizRev: 123,
+		OpKey: "edge-1|trolley.load|trolley:7|124", EventType: "trolley.load",
+		BizKey: "trolley:7", BizRev: 124,
 		Payload: mustJSON(t, map[string]any{
-			"number": 7, "rfid": "R7", "line_code": "L01",
-			"doffings": []map[string]any{{"winder_name": "x", "doff_no": 1, "end_time": time.Now().Format(time.RFC3339)}},
+			"number": 7, "rfid": "R7", "lot_code": "LOT1", "line_code": "L01",
+			"doffings": []map[string]any{
+				{"winder_name": "L01/W3/left", "doff_no": 6, "end_time": second.Format(time.RFC3339)},
+			},
 		}),
 	}})
-	if res[0].Status != OpConflict {
-		t.Fatalf("status = %q, want conflict", res[0].Status)
+	if res[0].Status != OpApplied {
+		t.Fatalf("同车号二次装车应叠加而不是冲突：%+v", res[0])
+	}
+
+	var trolleys []model.Trolley
+	db.Where("number = ?", 7).Find(&trolleys)
+	if len(trolleys) != 1 {
+		t.Fatalf("同车号应有且仅有一辆车，实际 %d 辆", len(trolleys))
+	}
+	var merged []int64
+	if err := json.Unmarshal([]byte(trolleys[0].DoffingIDs), &merged); err != nil {
+		t.Fatalf("doffing_ids 解析失败: %v (%s)", err, trolleys[0].DoffingIDs)
+	}
+	if len(merged) != 2 {
+		t.Fatalf("两趟落筒应合并为 2 个，实际 %v", merged)
+	}
+	if trolleys[0].LoadingTime.IsZero() {
+		t.Fatal("二次装车应刷新 loading_time")
+	}
+	var b2 model.Bobbin
+	db.First(&b2, 2)
+	if b2.CurrentPosition != "trolley" {
+		t.Fatalf("第二趟丝饼应上到车上，实际 %q", b2.CurrentPosition)
 	}
 }
 
@@ -682,5 +725,133 @@ func TestProcessBatch_PackingOrderCompleteCarriesQuantity(t *testing.T) {
 	db.First(&reloaded, order.ID)
 	if reloaded.Status != "completed" || reloaded.PackedQuantity != 36 {
 		t.Fatalf("order = %+v", reloaded)
+	}
+}
+
+// 拣选单全链路：建单 → 开工 → 完成，全部只凭业务编码幂等落地。
+//
+// 边端自增 id 与中心不同域，payload 里一旦混入 id 就会改到别的单上；
+// 重复投递必须回放 applied，而不是二次副作用。
+func TestProcessBatch_PickingOrderLifecycle(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT-P", Status: "active"}
+	db.Create(&lot)
+	wh := model.Warehouse{Code: "WH-P", Name: "原料库"}
+	db.Create(&wh)
+
+	const code = "JK-edge-1-261130-0001"
+	now := time.Now()
+	svc := NewEdgeOpService(db)
+
+	res := svc.ProcessBatch("edge-1", []OpsInput{
+		{
+			OpKey: "edge-1|picking_order.create|" + code + "|0", EventType: "picking_order.create",
+			BizKey: code, BizRev: 0,
+			Payload: mustJSON(t, map[string]any{
+				"code": code, "lot_code": "LOT-P", "warehouse_code": "WH-P",
+				"grade_code": "AA", "quantity": 12,
+				"created_at": now.Format(time.RFC3339), "status": "pending",
+			}),
+		},
+		{
+			OpKey: "edge-1|picking_order.start|" + code + "|2", EventType: "picking_order.start",
+			BizKey: code, BizRev: 2,
+			Payload: mustJSON(t, map[string]any{"code": code, "started_at": now.Format(time.RFC3339)}),
+		},
+		{
+			OpKey: "edge-1|picking_order.complete|" + code + "|1", EventType: "picking_order.complete",
+			BizKey: code, BizRev: 1,
+			Payload: mustJSON(t, map[string]any{"code": code, "completed_at": now.Format(time.RFC3339)}),
+		},
+	})
+	for _, r := range res {
+		if r.Status != OpApplied {
+			t.Fatalf("op %s status=%q err=%s", r.OpKey, r.Status, r.Error)
+		}
+	}
+
+	var order model.PickingOrder
+	if err := db.Where("code = ?", code).First(&order).Error; err != nil {
+		t.Fatalf("picking order 未落地: %v", err)
+	}
+	if order.Status != "completed" || order.CompletedAt == nil {
+		t.Fatalf("order = %+v, want completed", order)
+	}
+	if order.LotID != lot.ID || order.WarehouseID != wh.ID || order.Quantity != 12 {
+		t.Fatalf("业务键解析错误: %+v", order)
+	}
+
+	// 重复投递同一建单 op：回放 applied，不产生第二行。
+	replay := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|picking_order.create|" + code + "|0", EventType: "picking_order.create",
+		BizKey: code, BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"code": code, "lot_code": "LOT-P", "warehouse_code": "WH-P",
+			"grade_code": "AA", "quantity": 12,
+		}),
+	}})
+	if replay[0].Status != OpApplied {
+		t.Fatalf("重复建单应回放 applied，实际 %+v", replay[0])
+	}
+	var n int64
+	db.Model(&model.PickingOrder{}).Where("code = ?", code).Count(&n)
+	if n != 1 {
+		t.Fatalf("同一编码只允许一张单，实际 %d", n)
+	}
+
+	// 已完成后再来一条开工：终态不回退。
+	lateStart := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|picking_order.start|" + code + "|3", EventType: "picking_order.start",
+		BizKey: code, BizRev: 3,
+		Payload: mustJSON(t, map[string]any{"code": code}),
+	}})
+	if lateStart[0].Status != OpApplied {
+		t.Fatalf("晚到开工应回放 applied，实际 %+v", lateStart[0])
+	}
+	db.First(&order, order.ID)
+	if order.Status != "completed" {
+		t.Fatalf("完成是终态，晚到开工不得回退，实际 %q", order.Status)
+	}
+}
+
+// 同一编码但字段不一致的建单判冲突：两端各建了一张单，不能静默取其一只。
+func TestProcessBatch_PickingOrderCreateConflict(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT-P", Status: "active"}
+	db.Create(&lot)
+	code := "JK-edge-1-261130-0002"
+	db.Create(&model.PickingOrder{Code: &code, LotID: lot.ID, GradeCode: "AA", Quantity: 12, Status: "pending"})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|picking_order.create|" + code + "|9", EventType: "picking_order.create",
+		BizKey: code, BizRev: 9,
+		Payload: mustJSON(t, map[string]any{
+			"code": code, "lot_code": "LOT-P", "grade_code": "AA", "quantity": 99,
+		}),
+	}})
+	if res[0].Status != OpConflict {
+		t.Fatalf("同编码不同数量应判冲突，实际 %+v", res[0])
+	}
+}
+
+// 批次未同步到中心时建单返回 retryable（不落 edge_ops），主数据到达后可重试。
+func TestProcessBatch_PickingOrderCreateWaitsForLot(t *testing.T) {
+	db := opTestDB(t)
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|picking_order.create|JK-MISSING|0", EventType: "picking_order.create",
+		BizKey: "JK-MISSING", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"code": "JK-MISSING", "lot_code": "NOPE", "quantity": 1,
+		}),
+	}})
+	if res[0].Status != OpRetryable || !res[0].Retryable {
+		t.Fatalf("批次缺失应 retryable，实际 %+v", res[0])
+	}
+	var n int64
+	db.Model(&model.EdgeOp{}).Where("op_key = ?", "edge-1|picking_order.create|JK-MISSING|0").Count(&n)
+	if n != 0 {
+		t.Fatalf("retryable 不应留下 edge_ops 占位，实际 %d 行", n)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/igh-platform/igh-platform/internal/server/model"
 	"github.com/igh-platform/igh-platform/internal/shared/logger"
 	"github.com/igh-platform/igh-platform/internal/shared/packingcode"
+	"github.com/igh-platform/igh-platform/internal/shared/pickingcode"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -38,8 +39,44 @@ func (s *OrderService) ListPickingOrders(lotID int64, status string, page, pageS
 	return orders, total, err
 }
 
+// ErrPickingCodeExists 表示拣选单业务编码已被占用（HTTP 层映射为 409）。
+var ErrPickingCodeExists = errors.New("拣选单编码已存在")
+
+// CreatePickingOrder 建单并补齐业务编码。
+//
+// 与包装单同一套规则：中心补码固定来源段 center，边端编码原样保留。
+// 没有编码时开工/完成的事实就无法跨端对上号，所以建单必须落码。
 func (s *OrderService) CreatePickingOrder(order *model.PickingOrder) error {
-	return s.db.Create(order).Error
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		code := ""
+		if order.Code != nil {
+			code = strings.TrimSpace(*order.Code)
+		}
+		if code == "" {
+			gen, err := pickingcode.Next(tx, pickingcode.CenterSource, time.Now())
+			if err != nil {
+				return err
+			}
+			code = gen
+		} else {
+			var n int64
+			if err := tx.Model(&model.PickingOrder{}).Where("code = ?", code).Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				return ErrPickingCodeExists
+			}
+		}
+		order.Code = &code
+		if err := tx.Create(order).Error; err != nil {
+			// 并发下的最终裁决仍是唯一索引。
+			if isDuplicateKey(err) {
+				return ErrPickingCodeExists
+			}
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *OrderService) StartPickingOrder(id int64) error {

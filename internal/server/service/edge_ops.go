@@ -203,6 +203,12 @@ func (s *EdgeOpService) apply(tx *gorm.DB, edgeID string, in OpsInput) applyOutc
 		return s.applyPackingOrderStart(tx, in)
 	case "packing_order.complete":
 		return s.applyPackingOrderComplete(tx, in)
+	case "picking_order.create":
+		return s.applyPickingOrderCreate(tx, in)
+	case "picking_order.start":
+		return s.applyPickingOrderStart(tx, in)
+	case "picking_order.complete":
+		return s.applyPickingOrderComplete(tx, in)
 	case "pallet.complete":
 		return s.applyPalletComplete(tx, in)
 	default:
@@ -337,26 +343,9 @@ func (s *EdgeOpService) applyTrolleyLoad(tx *gorm.DB, edgeID string, in OpsInput
 		return deadOutcome("doffings required")
 	}
 
-	// trolleys 只允许新建：按 number/rfid 判重，已存在即状态冲突。
-	//
-	// 列名必须是 rf_id（GORM 把字段 RFID 转成 rf_id）。这里曾写成 "rfid"，
-	// SQLite 上语句报错但不中止后续、错误又被忽略，判重静默失效；
-	// PostgreSQL 上语句报错即整事务中止，表现为永久 retryable。
-	// 因此每个查询都必须检查错误，不能靠"计数为 0"推断不存在。
-	var cnt int64
-	if p.RFID != "" {
-		if err := tx.Model(&model.Trolley{}).Where("rf_id = ?", p.RFID).Count(&cnt).Error; err != nil {
-			return retryableOutcome(err.Error())
-		}
-	}
-	if cnt == 0 {
-		if err := tx.Model(&model.Trolley{}).Where("number = ?", p.Number).Count(&cnt).Error; err != nil {
-			return retryableOutcome(err.Error())
-		}
-	}
-	if cnt > 0 {
-		return conflictOutcome(fmt.Sprintf("trolley already exists (number=%d rfid=%s)", p.Number, p.RFID))
-	}
+	// 同车号二次装车允许并入已有车：现场一趟装不完、卸完再装同批货
+	// 都是常态。是否冲突交给 LoadTrolley 判定——只有车号与 RFID
+	// 指向不同车时才交人工核对。
 
 	var line model.ProductionLine
 	if err := tx.Where("code = ?", p.LineCode).First(&line).Error; err != nil {
@@ -404,6 +393,9 @@ func (s *EdgeOpService) applyTrolleyLoad(tx *gorm.DB, edgeID string, in OpsInput
 	prod.SetGeometry(NewSiteGeometry(tx))
 	trolley, err := prod.LoadTrolley(edgeID, p.Number, p.RFID, lotID, line.ID, ids)
 	if err != nil {
+		if errors.Is(err, ErrTrolleyIdentityConflict) {
+			return conflictOutcome(err.Error())
+		}
 		return retryableOutcome(err.Error())
 	}
 	return appliedOutcome(map[string]any{
@@ -778,6 +770,205 @@ func (s *EdgeOpService) applyPackingOrderComplete(tx *gorm.DB, in OpsInput) appl
 	}
 	return appliedOutcome(map[string]any{
 		"packing_order_id": order.ID, "code": code, "status": "completed",
+	})
+}
+
+// --- 拣选单 ---
+//
+// 与包装单同一套跨端约定：只认业务编码，不收边端自增 id；
+// 建单/开工/完成是三条独立事实，靠 biz_rev 落到不同 op_key。
+// 中心的下行同步也会把编码带给边端，因此"中心建单、边端执行"这条主链路
+// 与"边端离线建单"共用同一套幂等逻辑。
+
+// applyPickingOrderCreate 按业务编码幂等落一张拣选单。
+func (s *EdgeOpService) applyPickingOrderCreate(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		Code          string `json:"code"`
+		LotCode       string `json:"lot_code"`
+		WarehouseCode string `json:"warehouse_code"`
+		GradeCode     string `json:"grade_code"`
+		Quantity      int    `json:"quantity"`
+		CreatedAt     string `json:"created_at"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	code := strings.TrimSpace(p.Code)
+	lotCode := strings.TrimSpace(p.LotCode)
+	if code == "" || lotCode == "" || p.Quantity < 1 {
+		return deadOutcome("code/lot_code/quantity required")
+	}
+
+	var lot model.Lot
+	if err := tx.Where("code = ?", lotCode).First(&lot).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return retryableOutcome("lot not found: " + lotCode)
+		}
+		return retryableOutcome(err.Error())
+	}
+
+	var warehouseID int64
+	if wc := strings.TrimSpace(p.WarehouseCode); wc != "" {
+		var wh model.Warehouse
+		if err := tx.Where("code = ?", wc).First(&wh).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return retryableOutcome("warehouse not found: " + wc)
+			}
+			return retryableOutcome(err.Error())
+		}
+		warehouseID = wh.ID
+	}
+
+	var existing model.PickingOrder
+	err := tx.Where("code = ?", code).First(&existing).Error
+	if err == nil {
+		// 同一编码的建单事实只允许存在一份；字段不一致说明两端各建了一张单，
+		// 静默取其一会让另一端的开工/完成对到错误的批次或仓库上。
+		if existing.LotID != lot.ID || existing.WarehouseID != warehouseID ||
+			existing.GradeCode != p.GradeCode || existing.Quantity != p.Quantity {
+			return conflictOutcome(fmt.Sprintf(
+				"picking order %s already exists with different lot/warehouse/grade/quantity", code))
+		}
+		return appliedOutcome(map[string]any{"picking_order_id": existing.ID, "code": code})
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return retryableOutcome(err.Error())
+	}
+
+	createdAt := time.Now()
+	if p.CreatedAt != "" {
+		ts, err := time.Parse(time.RFC3339, p.CreatedAt)
+		if err != nil {
+			return deadOutcome("invalid created_at: " + p.CreatedAt)
+		}
+		createdAt = ts
+	}
+
+	order := model.PickingOrder{
+		Code:        &code,
+		LotID:       lot.ID,
+		WarehouseID: warehouseID,
+		GradeCode:   p.GradeCode,
+		Quantity:    p.Quantity,
+		// 建单只落 pending：建完即完成是两次事实，必须走 complete 分支。
+		Status:    "pending",
+		CreatedAt: createdAt,
+	}
+	if err := tx.Create(&order).Error; err != nil {
+		if isDuplicateKey(err) {
+			return retryableOutcome("picking order create raced on code " + code)
+		}
+		return retryableOutcome(err.Error())
+	}
+	return appliedOutcome(map[string]any{"picking_order_id": order.ID, "code": code})
+}
+
+// applyPickingOrderStart 把拣选单置为在制。
+//
+// 与包装单一致：允许先于建单到达（retryable），已完成收到 start 只回放，
+// 不把终态回退成 in_progress。
+func (s *EdgeOpService) applyPickingOrderStart(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		Code      string `json:"code"`
+		StartedAt string `json:"started_at"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	code := strings.TrimSpace(p.Code)
+	if code == "" {
+		return deadOutcome("code required")
+	}
+
+	var order model.PickingOrder
+	if err := tx.Where("code = ?", code).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return retryableOutcome("picking order not found: " + code)
+		}
+		return retryableOutcome(err.Error())
+	}
+	if order.Status == "completed" {
+		return appliedOutcome(map[string]any{
+			"picking_order_id": order.ID, "code": code, "status": "completed",
+		})
+	}
+	if order.Status == "in_progress" {
+		// 已开工即事实，重复开始不覆盖首次开工时间。
+		return appliedOutcome(map[string]any{
+			"picking_order_id": order.ID, "code": code, "status": "in_progress",
+		})
+	}
+
+	startedAt := time.Now()
+	if p.StartedAt != "" {
+		ts, err := time.Parse(time.RFC3339, p.StartedAt)
+		if err != nil {
+			return deadOutcome("invalid started_at: " + p.StartedAt)
+		}
+		startedAt = ts
+	}
+	// 条件更新兜住并发：期间若被 complete 抢先，这里不能把状态写回去。
+	res := tx.Model(&model.PickingOrder{}).
+		Where("id = ? AND status = ?", order.ID, "pending").
+		Updates(map[string]any{"status": "in_progress", "started_at": startedAt})
+	if res.Error != nil {
+		return retryableOutcome(res.Error.Error())
+	}
+	if res.RowsAffected == 0 {
+		var after model.PickingOrder
+		if err := tx.Select("id", "status").First(&after, order.ID).Error; err != nil {
+			return retryableOutcome(err.Error())
+		}
+		return appliedOutcome(map[string]any{
+			"picking_order_id": after.ID, "code": code, "status": after.Status,
+		})
+	}
+	return appliedOutcome(map[string]any{
+		"picking_order_id": order.ID, "code": code, "status": "in_progress",
+	})
+}
+
+// applyPickingOrderComplete 置拣选单完成。已完成即事实，重复完成只回放。
+func (s *EdgeOpService) applyPickingOrderComplete(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		Code        string `json:"code"`
+		CompletedAt string `json:"completed_at"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	code := strings.TrimSpace(p.Code)
+	if code == "" {
+		return deadOutcome("code required")
+	}
+
+	var order model.PickingOrder
+	if err := tx.Where("code = ?", code).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return retryableOutcome("picking order not found: " + code)
+		}
+		return retryableOutcome(err.Error())
+	}
+	if order.Status == "completed" {
+		return appliedOutcome(map[string]any{
+			"picking_order_id": order.ID, "code": code, "status": "completed",
+		})
+	}
+
+	completedAt := time.Now()
+	if p.CompletedAt != "" {
+		ts, err := time.Parse(time.RFC3339, p.CompletedAt)
+		if err != nil {
+			return deadOutcome("invalid completed_at: " + p.CompletedAt)
+		}
+		completedAt = ts
+	}
+	if err := tx.Model(&model.PickingOrder{}).Where("id = ?", order.ID).
+		Updates(map[string]any{"status": "completed", "completed_at": completedAt}).Error; err != nil {
+		return retryableOutcome(err.Error())
+	}
+	return appliedOutcome(map[string]any{
+		"picking_order_id": order.ID, "code": code, "status": "completed",
 	})
 }
 

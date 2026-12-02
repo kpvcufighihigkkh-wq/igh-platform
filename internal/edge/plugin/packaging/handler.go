@@ -13,6 +13,7 @@ import (
 	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"github.com/igh-platform/igh-platform/internal/shared/packingcode"
+	"github.com/igh-platform/igh-platform/internal/shared/pickingcode"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
 	"gorm.io/gorm"
 )
@@ -48,46 +49,215 @@ func (h *handler) listPickingOrders(c *gin.Context) {
 	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{"total": total, "items": orders}})
 }
 
+// createPickingOrderReq 是拣选单建单的显式入参。
+//
+// 不直接绑定 model.PickingOrder：id/status/started_at 是两端各自的派生列，
+// 让客户端传等于把内部结构暴露成协议。
+type createPickingOrderReq struct {
+	LotID       int64  `json:"lot_id" binding:"required"`
+	WarehouseID int64  `json:"warehouse_id"`
+	GradeCode   string `json:"grade_code"`
+	Quantity    int    `json:"quantity" binding:"required,min=1"`
+	// Code 可选：外部系统已给定单号时沿用；为空时边端本地生成。
+	Code string `json:"code"`
+}
+
+var (
+	errPickingCodeExists = errors.New("拣选单编码已存在")
+	errPickingNoCode     = errors.New("拣选单缺少业务编码")
+	errPickingState      = errors.New("拣选单当前状态不允许该操作")
+)
+
+// createPickingOrder 在边端建单。
+//
+// 本地写库、生成/校验编码、outbox 入队同事务：现场看到"单已建"与
+// 中心能收到这张单必须是同一个事实，任何一半成功都会造成长期不一致。
 func (h *handler) createPickingOrder(c *gin.Context) {
-	var order model.PickingOrder
-	if err := c.ShouldBindJSON(&order); err != nil {
+	var req createPickingOrderReq
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: err.Error()})
 		return
 	}
-	order.Status = "pending"
-	order.CreatedAt = time.Now()
-	if err := h.db.Create(&order).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+
+	code := strings.TrimSpace(req.Code)
+	now := time.Now()
+	var order model.PickingOrder
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		// 批次/仓库必须已同步到本地：编一个中心解析不到的编码只会变成永久 retryable。
+		var lot model.Lot
+		if err := tx.Select("id", "code").First(&lot, req.LotID).Error; err != nil {
+			return err
+		}
+		var warehouseCode string
+		if req.WarehouseID > 0 {
+			var wh model.Warehouse
+			if err := tx.Select("id", "code").First(&wh, req.WarehouseID).Error; err != nil {
+				return err
+			}
+			warehouseCode = wh.Code
+		}
+
+		if code == "" {
+			gen, err := pickingcode.Next(tx, h.edgeID, now)
+			if err != nil {
+				return err
+			}
+			code = gen
+		} else {
+			var n int64
+			if err := tx.Model(&model.PickingOrder{}).Where("code = ?", code).Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				return errPickingCodeExists
+			}
+		}
+
+		order = model.PickingOrder{
+			Code:        &code,
+			LotID:       lot.ID,
+			WarehouseID: req.WarehouseID,
+			GradeCode:   req.GradeCode,
+			Quantity:    req.Quantity,
+			Status:      "pending",
+			CreatedAt:   now,
+		}
+		if err := tx.Create(&order).Error; err != nil {
+			// 并发下预查可能都通过，最终仍由唯一索引裁决。
+			if isDuplicateKey(err) {
+				return errPickingCodeExists
+			}
+			return err
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPickingOrderCreate, code, 0, map[string]any{
+			"code":           code,
+			"lot_code":       lot.Code,
+			"warehouse_code": warehouseCode,
+			"grade_code":     req.GradeCode,
+			"quantity":       req.Quantity,
+			"created_at":     now.Format(time.RFC3339),
+			"status":         "pending",
+		})
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errPickingCodeExists):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "批次或仓库不存在"})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
 		return
 	}
 	c.JSON(http.StatusCreated, types.Response{Code: 0, Data: order})
 }
 
+// startPickingOrder 开工一张拣选单。
+//
+// 本地状态更新与 start 上行同事务：现场看到"已开工"而中心停在 pending，
+// 两端对在制单的判断就会长期分叉。条件更新保证重复点击只成功一次，
+// 命中 0 行按 409 返回，不产生第二条 op。
 func (h *handler) startPickingOrder(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "非法订单 id"})
+		return
+	}
+
 	now := time.Now()
-	result := h.db.Model(&model.PickingOrder{}).Where("id = ? AND status = ?", id, "pending").Updates(map[string]any{
-		"status":     "in_progress",
-		"started_at": now,
+	var code string
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var order model.PickingOrder
+		if err := tx.First(&order, id).Error; err != nil {
+			return err
+		}
+		if order.Code == nil || strings.TrimSpace(*order.Code) == "" {
+			// 存量单没有编码就无法生成跨端业务键，不能发一条空 code 的操作。
+			return errPickingNoCode
+		}
+		code = strings.TrimSpace(*order.Code)
+
+		result := tx.Model(&model.PickingOrder{}).
+			Where("id = ? AND status = ?", id, "pending").
+			Updates(map[string]any{"status": "in_progress", "started_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			// 已完成/已开工/被另一端改过：与完成同一口径返回 409，且不再入队。
+			return errPickingState
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPickingOrderStart, code, 2, map[string]any{
+			"code":       code,
+			"started_at": now.Format(time.RFC3339),
+			"status":     "in_progress",
+		})
 	})
-	if result.RowsAffected == 0 {
-		// 状态已被另一端改过：与中心 writeOrderError 口径一致返回 409，
-		// 而不是 400（400 会让客户端误以为是请求格式有错）。
-		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "order not in pending status"})
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "订单不存在"})
+		case errors.Is(err, errPickingNoCode), errors.Is(err, errPickingState):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})
 }
 
+// completePickingOrder 完成一张拣选单。
+//
+// 只允许 in_progress→completed：pending 直接完成说明现场漏了开工，
+// 按状态冲突返回比静默补一步更符合"每一步都是现场事实"的语义。
 func (h *handler) completePickingOrder(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "非法订单 id"})
+		return
+	}
+
 	now := time.Now()
-	result := h.db.Model(&model.PickingOrder{}).Where("id = ? AND status = ?", id, "in_progress").Updates(map[string]any{
-		"status":       "completed",
-		"completed_at": now,
+	var code string
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var order model.PickingOrder
+		if err := tx.First(&order, id).Error; err != nil {
+			return err
+		}
+		if order.Code == nil || strings.TrimSpace(*order.Code) == "" {
+			return errPickingNoCode
+		}
+		code = strings.TrimSpace(*order.Code)
+
+		result := tx.Model(&model.PickingOrder{}).
+			Where("id = ? AND status = ?", id, "in_progress").
+			Updates(map[string]any{"status": "completed", "completed_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return errPickingState
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPickingOrderComplete, code, 1, map[string]any{
+			"code":         code,
+			"completed_at": now.Format(time.RFC3339),
+			"status":       "completed",
+		})
 	})
-	if result.RowsAffected == 0 {
-		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "order not in progress"})
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "订单不存在"})
+		case errors.Is(err, errPickingNoCode), errors.Is(err, errPickingState):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})

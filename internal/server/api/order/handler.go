@@ -52,6 +52,11 @@ func (h *Handler) createPickingOrder(c *gin.Context) {
 		return
 	}
 	if err := h.svc.CreatePickingOrder(&order); err != nil {
+		// 重复单号是调用方能修正的输入问题，不该报 500。
+		if errors.Is(err, service.ErrPickingCodeExists) {
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+			return
+		}
 		c.JSON(500, types.Response{Code: 500, Message: err.Error()})
 		return
 	}

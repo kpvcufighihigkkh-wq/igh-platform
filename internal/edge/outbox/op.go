@@ -27,6 +27,12 @@ const (
 	EventPackingOrderComplete = "packing_order.complete"
 	EventPackingOrderStart    = "packing_order.start"
 
+	// 拣选单建单 / 开工 / 完成，rev 约定与包装单相同（create=0/complete=1/start=2）。
+	// 中心只按编码幂等落状态，绝不收边端自增 id。
+	EventPickingOrderCreate   = "picking_order.create"
+	EventPickingOrderStart    = "picking_order.start"
+	EventPickingOrderComplete = "picking_order.complete"
+
 	// 手工补录一垛。PLC 出垛走事件通道（packing_complete），
 	// 包装工位页面手工完成走这里：两条入口都要让中心拿到"这垛归属哪张单"，
 	// 否则中心只能看到一张永远 0 进度的包装单。
