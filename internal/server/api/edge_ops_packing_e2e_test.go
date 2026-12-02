@@ -197,19 +197,84 @@ func TestPackingOrder_EndToEnd(t *testing.T) {
 		t.Fatalf("重传后 outbox 行数 = %d, want 0", n)
 	}
 
-	// 4) 完成：边端本地置 completed，入队 complete；重复点击 409 且不新增 op。
+	// 4) 开始：边端 pending→in_progress 并入队 start（rev=2）。
+	//    建单/开工/完成三条事实共用同一业务编码，靠 event_type+rev 派生不同
+	//    op_key；start 若与 create 撞 key，中心会把开工当建单回放，
+	//    订单就会永远停在 pending。
+	w = e2ePut(t, pr, fmt.Sprintf("/api/v1/packing-orders/%d/start", createResp.Data.ID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("开始 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var edgeOrder model.PackingOrder
+	edge.First(&edgeOrder, createResp.Data.ID)
+	if edgeOrder.Status != "in_progress" || edgeOrder.StartedAt == nil {
+		t.Fatalf("边端订单未开工: %+v", edgeOrder)
+	}
+	edgeStartedAt := *edgeOrder.StartedAt
+
+	var startOps []outbox.Op
+	edge.Where("event_type = ?", outbox.EventPackingOrderStart).Find(&startOps)
+	if len(startOps) != 1 {
+		t.Fatalf("start op 行数 = %d, want 1", len(startOps))
+	}
+	startOp := startOps[0]
+	if startOp.BizRev != 2 || startOp.OpKey == createOp.OpKey {
+		t.Fatalf("start op = %+v, create op_key = %s", startOp, createOp.OpKey)
+	}
+	if want := outbox.OpKey(edgeID, outbox.EventPackingOrderStart, code, 2); startOp.OpKey != want {
+		t.Fatalf("start op_key = %s, want %s", startOp.OpKey, want)
+	}
+
+	// 重复点开始：409 且不新增第二条 start op——重传对中心没有新事实。
+	w = e2ePut(t, pr, fmt.Sprintf("/api/v1/packing-orders/%d/start", createResp.Data.ID))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("重复开始 status=%d, want 409", w.Code)
+	}
+	edge.Model(&outbox.Op{}).Where("event_type = ?", outbox.EventPackingOrderStart).Count(&n)
+	if n != 1 {
+		t.Fatalf("重复开始后 start op 行数 = %d, want 1", n)
+	}
+
+	flush("start")
+	center.First(&centerOrder, centerOrder.ID)
+	if centerOrder.Status != "in_progress" || centerOrder.StartedAt == nil {
+		t.Fatalf("中心订单未开工: %+v", centerOrder)
+	}
+	// 上行时间按 RFC3339 传输只到秒，按秒比较两端的开工时刻。
+	if centerOrder.StartedAt.Unix() != edgeStartedAt.Truncate(time.Second).Unix() {
+		t.Fatalf("中心 started_at = %v, want %v", centerOrder.StartedAt, edgeStartedAt)
+	}
+	centerStartedAt := *centerOrder.StartedAt
+
+	// ack 丢失后按同一 op_key 重传 start：中心已处理过只回放结果，
+	// 开工时间必须保持首次值，否则断网重连会把开工时刻往后推。
+	if err := outbox.Enqueue(edge, edgeID, outbox.EventPackingOrderStart, code, 2,
+		json.RawMessage(startOp.Payload)); err != nil {
+		t.Fatalf("重新入队 start: %v", err)
+	}
+	flush("start replay")
+	center.First(&centerOrder, centerOrder.ID)
+	if centerOrder.Status != "in_progress" || centerOrder.StartedAt == nil ||
+		!centerOrder.StartedAt.Equal(centerStartedAt) {
+		t.Fatalf("重传 start 后中心订单 = %+v, want started_at=%v", centerOrder, centerStartedAt)
+	}
+
+	// 5) 完成：边端本地置 completed，入队 complete；重复点击 409 且不新增 op。
 	w = e2ePut(t, pr, fmt.Sprintf("/api/v1/packing-orders/%d/complete", createResp.Data.ID))
 	if w.Code != http.StatusOK {
 		t.Fatalf("完成 status=%d body=%s", w.Code, w.Body.String())
 	}
-	var edgeOrder model.PackingOrder
 	edge.First(&edgeOrder, createResp.Data.ID)
 	if edgeOrder.Status != "completed" || edgeOrder.CompletedAt == nil {
 		t.Fatalf("边端订单 = %+v", edgeOrder)
 	}
-	edge.Model(&outbox.Op{}).Where("event_type = ?", outbox.EventPackingOrderComplete).Count(&n)
-	if n != 1 {
-		t.Fatalf("complete op 行数 = %d, want 1", n)
+	var completeOp outbox.Op
+	if err := edge.Where("event_type = ?", outbox.EventPackingOrderComplete).First(&completeOp).Error; err != nil {
+		t.Fatalf("未写 complete op: %v", err)
+	}
+	// 完成与开工是两条独立事实：op_key 不能互相覆盖。
+	if completeOp.OpKey == startOp.OpKey || completeOp.OpKey == createOp.OpKey {
+		t.Fatalf("complete op_key = %s 与 create/start 冲突", completeOp.OpKey)
 	}
 	w = e2ePut(t, pr, fmt.Sprintf("/api/v1/packing-orders/%d/complete", createResp.Data.ID))
 	if w.Code != http.StatusConflict {
@@ -225,8 +290,28 @@ func TestPackingOrder_EndToEnd(t *testing.T) {
 	if centerOrder.Status != "completed" || centerOrder.CompletedAt == nil {
 		t.Fatalf("中心订单未完成: %+v", centerOrder)
 	}
+	centerCompletedAt := *centerOrder.CompletedAt
 
-	// 5) 同 code 不同 target：conflict，中心原行不被覆盖。
+	// 重传 complete 再 flush：完成是终态，只回放，不覆盖首次完成时间。
+	if err := outbox.Enqueue(edge, edgeID, outbox.EventPackingOrderComplete, code, 1,
+		json.RawMessage(completeOp.Payload)); err != nil {
+		t.Fatalf("重新入队 complete: %v", err)
+	}
+	flush("complete replay")
+	// 再空跑一次 flush：没有待上行操作时，中心的两个时间戳一个字都不能变。
+	flush("idle")
+	center.First(&centerOrder, centerOrder.ID)
+	if centerOrder.Status != "completed" || centerOrder.StartedAt == nil || centerOrder.CompletedAt == nil {
+		t.Fatalf("重复 flush 后中心订单 = %+v", centerOrder)
+	}
+	if !centerOrder.StartedAt.Equal(centerStartedAt) {
+		t.Fatalf("重复 flush 改动了 started_at: %v -> %v", centerStartedAt, centerOrder.StartedAt)
+	}
+	if !centerOrder.CompletedAt.Equal(centerCompletedAt) {
+		t.Fatalf("重复 flush 改动了 completed_at: %v -> %v", centerCompletedAt, centerOrder.CompletedAt)
+	}
+
+	// 6) 同 code 不同 target：conflict，中心原行不被覆盖。
 	conflictOpKey := "edge-pk-e2e|packing_order.create|" + code + "|9"
 	results := postCenterOps(t, centerSrv.Config.Handler, apiKey, "edge-pk-e2e", []map[string]any{{
 		"op_key": conflictOpKey, "event_type": "packing_order.create",
@@ -241,7 +326,7 @@ func TestPackingOrder_EndToEnd(t *testing.T) {
 		t.Fatalf("冲突后原行被覆盖: %+v", centerOrder)
 	}
 
-	// 6) 未知批次：retryable，不建行、不写 edge_ops；批次到达后同一 op 可 applied。
+	// 7) 未知批次：retryable，不建行、不写 edge_ops；批次到达后同一 op 可 applied。
 	missingCode := "PK-edge-pk-e2e-261130-0099"
 	missingKey := "edge-pk-e2e|packing_order.create|" + missingCode + "|0"
 	missingOp := map[string]any{
@@ -270,7 +355,7 @@ func TestPackingOrder_EndToEnd(t *testing.T) {
 		t.Fatalf("批次到达后应 applied, got %+v", results[missingKey])
 	}
 
-	// 7) complete 先于 create：retryable 且不写 edge_ops；create 到位后可 applied。
+	// 8) complete 先于 create：retryable 且不写 edge_ops；create 到位后可 applied。
 	earlyCode := "PK-edge-pk-e2e-261130-0100"
 	completeKey := "edge-pk-e2e|packing_order.complete|" + earlyCode + "|1"
 	completeBody := map[string]any{

@@ -51,10 +51,11 @@
 
 <script setup lang="ts">
 import { ref, onMounted, watch, h } from 'vue'
-import { NTag, NButton } from 'naive-ui'
+import { NTag, NButton, useMessage } from 'naive-ui'
 import http from '../../api/http'
 import { tStatus } from '../../utils/status'
 
+const msg = useMessage()
 const activeTab = ref('picking')
 const loading = ref(false)
 
@@ -133,7 +134,10 @@ const packColumns = [
   { title: '状态', key: 'status', width: 80, render: (r: any) => h(NTag, { type: r.status === 'completed' ? 'success' : r.status === 'in_progress' ? 'warning' : 'default', size: 'small' }, () => tStatus(r.status)) },
   { title: '创建时间', key: 'created_at', width: 160, render: (r: any) => new Date(r.created_at).toLocaleString('zh-CN') },
   { title: '操作', key: 'actions', width: 80, render: (r: any) => {
+    // 与中心状态机一致：pending 先开工，in_progress 才能完成；
+    // completed 不给按钮，避免点出必然 409 的请求。
     if (r.status === 'pending') return h(NButton, { size: 'small', type: 'info', onClick: () => startPack(r.id) }, () => '开始')
+    if (r.status === 'in_progress') return h(NButton, { size: 'small', type: 'success', onClick: () => completePack(r.id) }, () => '完成')
     return null
   }},
 ]
@@ -155,6 +159,22 @@ async function createPackOrder() {
 async function startPack(id: number) {
   await http.put(`/packing-orders/${id}/start`)
   fetchPackOrders()
+}
+
+// completePack 走中心完成接口。409 表示订单状态已被另一端改过（如边端刚完成），
+// 必须提示并刷新，不能静默——否则现场会误以为按钮没生效。
+async function completePack(id: number) {
+  try {
+    await http.put(`/packing-orders/${id}/complete`)
+    fetchPackOrders()
+  } catch (e: any) {
+    if (e?.response?.status === 409) {
+      msg.error('状态已变更，请刷新后重试')
+      fetchPackOrders()
+      return
+    }
+    msg.error(e?.message || '完成失败')
+  }
 }
 
 // --- Pallets ---
