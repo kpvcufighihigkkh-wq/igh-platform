@@ -156,11 +156,20 @@ func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName strin
 
 	// 丝锭编码要用批号而不是 lot_id：编码是给人和扫码枪看的，
 	// 印在标签上的必须是现场认识的批号。
-	var lotCode string
-	if err := s.db.Model(&model.Lot{}).Where("id = ?", lotID).
-		Pluck("code", &lotCode).Error; err != nil {
-		return nil, fmt.Errorf("查询批号失败（lot_id=%d）: %w", lotID, err)
+	//
+	// 这里同时把批次状态读出来做准入：结批后同批号的落筒事件仍在网络上
+	// 传来时（边端缓存、重放），继续入库会让产量与实物、报表长期对不上。
+	var lot model.Lot
+	if err := s.db.Select("id", "code", "status", "end_lot").First(&lot, lotID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("批次不存在（lot_id=%d）", lotID)
+		}
+		return nil, fmt.Errorf("查询批次失败（lot_id=%d）: %w", lotID, err)
 	}
+	if lot.EndLot || lot.Status == "completed" {
+		return nil, fmt.Errorf("批次 %s 已结批，拒绝新落筒", lot.Code)
+	}
+	lotCode := lot.Code
 	// 产线编码同理，而且是唯一性的一部分：批号不隐含产线，
 	// 同一批次可以并行在多条线上生产，两边机位号都从 1 开始。
 	var lineCode string
@@ -390,6 +399,12 @@ func (s *ProductionService) fillTrolleyRemain(trolleys []model.Trolley) error {
 // 无法判断以谁为准——硬并会把两辆车的装卸事实混到一辆上，只能交人工核对。
 var ErrTrolleyIdentityConflict = errors.New("车号与 RFID 指向不同的料车")
 
+// ErrTrolleyNoBobbins 表示提交的落筒没有"在卷绕机上待装"的丝饼。
+//
+// 页面可能整批提交最近若干条落纱，其中已装过车的落筒没有可装锭；
+// 只剩这类落筒时不得凭空建一辆空车或把历史落筒再记一次。
+var ErrTrolleyNoBobbins = errors.New("这些落筒没有可装的丝饼（可能已装过车或尚未同步）")
+
 // LoadTrolley 装载一车：记录台车，并把锭的位置更新为"在台车上的哪个位置"。
 //
 // edgeCode 用于取该边端当前生效的装载位置查表；lineID 用于取线路的装载模式。
@@ -410,10 +425,6 @@ var ErrTrolleyIdentityConflict = errors.New("车号与 RFID 指向不同的料�
 // 因此按车号（或 RFID）并入已有车：落筒取并集、刷新装载时间，
 // 不再建第二行——否则"这辆车现在装了什么"要看多行才能拼出来。
 func (s *ProductionService) LoadTrolley(edgeCode string, number int, rfid string, lotID, lineID int64, doffingIDs []int64) (*model.Trolley, error) {
-	idsJSON, err := json.Marshal(doffingIDs)
-	if err != nil {
-		return nil, err
-	}
 
 	// 装载位置查表 + 线路装载模式
 	var seq *geometry.LoadingSequences
@@ -451,18 +462,47 @@ func (s *ProductionService) LoadTrolley(edgeCode string, number int, rfid string
 	}
 
 	var trolley *model.Trolley
-	err = s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		existing, err := findTrolleyForLoad(tx, number, rfid)
 		if err != nil {
 			return err
 		}
 		now := time.Now()
+
+		// 只把真正有"在卷绕机上待装"丝饼的落筒记到车上。
+		// 页面可能把最近若干条落纱整批提交，已装过车的落筒再记一次会让
+		// 应载数与车号归属都对不上；没有可装锭的落筒直接忽略。
+		loaded := make([]int64, 0, len(doffingIDs))
+		for _, id := range doffingIDs {
+			var n int64
+			if err := tx.Model(&model.Bobbin{}).
+				Where("doffing_id = ? AND current_position = ?", id, "winder").
+				Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				loaded = append(loaded, id)
+			}
+		}
+		if len(loaded) == 0 {
+			// 车已在册时视为重复点击（无新事实）；车不存在则不能凭空建一辆空车。
+			if existing != nil {
+				trolley = existing
+				return nil
+			}
+			return ErrTrolleyNoBobbins
+		}
+		loadedJSON, err := json.Marshal(loaded)
+		if err != nil {
+			return err
+		}
+
 		if existing == nil {
 			trolley = &model.Trolley{
 				Number:      number,
 				RFID:        rfid,
 				LotID:       &lotID,
-				DoffingIDs:  string(idsJSON),
+				DoffingIDs:  string(loadedJSON),
 				LoadingTime: now,
 				LineID:      &lineID,
 				Status:      "loaded",
@@ -474,7 +514,7 @@ func (s *ProductionService) LoadTrolley(edgeCode string, number int, rfid string
 		} else {
 			// 并入同一辆车：落筒取并集、刷新装载时间。车的 lot/line 跟随
 			// 最新一趟；丝饼自身仍带 lot，追溯不依赖这个汇总列。
-			merged, err := mergeDoffingIDs(existing.DoffingIDs, doffingIDs)
+			merged, err := mergeDoffingIDs(existing.DoffingIDs, loaded)
 			if err != nil {
 				return err
 			}

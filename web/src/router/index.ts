@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
+import http from '../api/http'
 
 // 边端二进制会往 index.html 注入 window.__IGH_EDGE__ = { type: "winding" }。
 // 管理端（中心托管或 Vite 开发）没有这个变量，走完整路由表。
@@ -100,7 +101,32 @@ const router = createRouter({
   routes: edgeType ? edgeRoutes : adminRoutes,
 })
 
-router.beforeEach((to, _from, next) => {
+// 模块开关 → 管理端路由。菜单置灰只防误点；直接输入 URL 也要拦：
+// 关闭的模块接口统一 403，放进去只会看到一片报错。
+const routeModule: Record<string, string> = {
+  AdminProduction: 'Winding',
+  AdminQuality: 'Quality',
+  AdminOrders: 'Packaging',
+  AdminWarehouse: 'Warehouse',
+  AdminMaintenance: 'Maintenance',
+  AdminERP: 'ERP',
+  AdminVehicles: 'Vehicle',
+}
+
+async function routeModuleEnabled(name: unknown): Promise<boolean> {
+  const key = typeof name === 'string' ? routeModule[name] : ''
+  if (!key) return true
+  try {
+    const r: any = await http.get('/admin/modules')
+    const mods = (r?.data || {}) as Record<string, boolean>
+    return mods[key] !== false
+  } catch {
+    // 读取失败时放行：接口自己会 403，把导航直接打断反而让人以为路由坏了。
+    return true
+  }
+}
+
+router.beforeEach(async (to, _from, next) => {
   // 边端不校验登录态：工位页面本就不需要 token
   if (edgeType) {
     next()
@@ -109,9 +135,13 @@ router.beforeEach((to, _from, next) => {
   const token = localStorage.getItem('token')
   if (to.path.startsWith('/admin') && !token) {
     next('/login')
-  } else {
-    next()
+    return
   }
+  if (to.path.startsWith('/admin') && token && !(await routeModuleEnabled(to.name))) {
+    next('/admin/dashboard')
+    return
+  }
+  next()
 })
 
 export default router

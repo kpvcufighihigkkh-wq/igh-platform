@@ -236,6 +236,8 @@ const trendBobbin = computed(() => trend.value.reduce((s, d) => s + (Number(d.bo
 // PLC 最近一次读到的料车 RFID。
 // 值来自 /edge/plc/values，页面不生成、不修改，只展示与使用。
 const currentTrolley = ref<number | null>(null)
+// 真实芯片号；与车号分开保存。把车号当 RFID 上行会让中心把两辆车的身份混在一起。
+const currentRFID = ref('')
 const plcDelayed = ref(false)
 
 const plcDelayText = computed(() => (plcDelayed.value ? '延迟' : '正常'))
@@ -405,16 +407,33 @@ async function loadPlc() {
     const r: any = await http.get('/edge/plc/values')
     plcDelayed.value = false
     const devices = (r.data?.devices || {}) as Record<string, Record<string, any>>
+    let number: number | null = null
+    let rfid = ''
+    let rfidNumeric: number | null = null
     for (const values of Object.values(devices)) {
       for (const [key, v] of Object.entries(values || {})) {
-        // 点表里料车相关字段的命名不固定，按语义匹配
-        if (/Trolley|RFID|Car_?No/i.test(key)) {
+        // 点表字段命名不固定，但 RFID 与车号必须分开取：
+        // 把车号写进 rfid 会让中心把"卡号"当成另一辆车。
+        if (/RF_?ID/i.test(key)) {
+          rfid = String(v ?? '').trim()
           const n = Number(v)
-          if (Number.isFinite(n) && n > 0) { currentTrolley.value = n; return }
+          if (Number.isFinite(n) && n > 0) rfidNumeric = n
+          continue
+        }
+        if (/Trolley|Car_?No/i.test(key)) {
+          const n = Number(v)
+          if (Number.isFinite(n) && n > 0 && number === null) number = n
         }
       }
     }
-    currentTrolley.value = null
+    // 点表只有 RFID 点位、没有单独车号点位时，沿用旧行为把数值当车号，
+    // 但不把它同时写成 RFID——那正是之前车号混进芯片号的来源。
+    if (number === null && rfidNumeric !== null) {
+      number = rfidNumeric
+      rfid = ''
+    }
+    currentTrolley.value = number
+    currentRFID.value = rfid
   } catch (e: any) {
     // 读不到 PLC 时明确显示"延迟"，而不是继续显示上一次的值——
     // 冻结的数字比错误提示更容易被误认为"机器停了"。
@@ -426,6 +445,7 @@ async function loadPlc() {
       plcDelayed.value = true
     }
     currentTrolley.value = null
+    currentRFID.value = ''
   }
 }
 
@@ -433,11 +453,14 @@ async function loadTrolley() {
   if (!currentTrolley.value || !lot.value) return
   busy.value = true
   try {
+    // 只提交当前批次的落筒：页面列表是最近若干条，跨批次整批提交会把
+    // 别的批次的锭记到本车上，应载数与追溯都会错。
+    const lotDoffings = doffings.value.filter((d) => !lot.value || Number(d.lot_id) === Number(lot.value.id))
     await http.post('/trolleys/load', {
       number: currentTrolley.value,
-      rfid: String(currentTrolley.value),
+      rfid: currentRFID.value,
       lot_id: lot.value.id,
-      doffing_ids: doffings.value.map((d) => d.id).join(','),
+      doffing_ids: lotDoffings.map((d) => d.id).join(','),
     })
     showToast(`料车 #${currentTrolley.value} 已装车`)
     await load()

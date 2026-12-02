@@ -1,11 +1,39 @@
 package service
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/igh-platform/igh-platform/internal/server/model"
+	"github.com/igh-platform/igh-platform/internal/shared/config"
+	"github.com/igh-platform/igh-platform/internal/shared/logger"
 	"gorm.io/gorm"
 )
+
+// ModuleSettingKey 是功能模块开关在 system_settings 的键。
+const ModuleSettingKey = "modules"
+
+// LoadModuleOverrides 用库里的开关覆盖配置文件值。
+//
+// 只改进程内字段时，重启就回退 project.yaml，现场改一次还得再改一次。
+// 没有记录或内容损坏时保留配置文件值：一条坏设置不该阻断服务启动，
+// 但要留下告警让运维知道现场改动没生效。
+func LoadModuleOverrides(db *gorm.DB, modules *config.Modules) {
+	var s model.SystemSetting
+	if err := db.Where("key = ?", ModuleSettingKey).First(&s).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			logger.L.Warnw("读取模块开关失败，沿用配置文件", "error", err)
+		}
+		return
+	}
+	var saved config.Modules
+	if err := json.Unmarshal([]byte(s.Value), &saved); err != nil {
+		logger.L.Warnw("模块开关键内容损坏，沿用配置文件", "value", s.Value, "error", err)
+		return
+	}
+	*modules = saved
+}
 
 type AdminService struct {
 	db *gorm.DB

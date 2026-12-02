@@ -407,14 +407,19 @@ func TestProcessBatch_TrolleyNoRFIDAllowsMultiple(t *testing.T) {
 	db.Create(&line)
 	lot := model.Lot{Code: "LOT1", Status: "active"}
 	db.Create(&lot)
-	end := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
-	df := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 5, LotID: lot.ID, EndTime: &end, BobbinCount: 1}
-	db.Create(&df)
 	// 种子里已有一辆空卡油车
 	db.Create(&model.Trolley{Number: 101, Status: "loaded"})
 
 	svc := NewEdgeOpService(db)
 	for i, num := range []int{201, 202} {
+		// 每辆车配一个独立的落筒与待装丝饼：装车只记录真正有可装锭的落筒。
+		end := time.Date(2026, 11, 1, 8+i, 0, 0, 0, time.UTC)
+		df := model.Doffing{LineID: line.ID, WinderName: "L01/W3/left", DoffNo: 5 + i,
+			LotID: lot.ID, EndTime: &end, BobbinCount: 1}
+		db.Create(&df)
+		db.Create(&model.Bobbin{Code: fmt.Sprintf("W-%d", num), DoffingID: df.ID, LotID: lot.ID,
+			CurrentPosition: "winder", PlaceInWinder: 1})
+
 		res := svc.ProcessBatch("edge-1", []OpsInput{{
 			OpKey:     fmt.Sprintf("edge-1|trolley.load|trolley:%d|%d", num, 200+i),
 			EventType: "trolley.load",
@@ -423,7 +428,7 @@ func TestProcessBatch_TrolleyNoRFIDAllowsMultiple(t *testing.T) {
 			Payload: mustJSON(t, map[string]any{
 				"number": num, "rfid": "", "lot_code": "LOT1", "line_code": "L01",
 				"doffings": []map[string]any{
-					{"winder_name": "L01/W3/left", "doff_no": 5, "end_time": end.Format(time.RFC3339)},
+					{"winder_name": "L01/W3/left", "doff_no": 5 + i, "end_time": end.Format(time.RFC3339)},
 				},
 			}),
 		}})

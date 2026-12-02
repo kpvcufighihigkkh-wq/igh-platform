@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/igh-platform/igh-platform/internal/server/model"
@@ -253,5 +254,53 @@ func TestSiteGeometry_CachesByVersion(t *testing.T) {
 	ls3, _ := geom.LoadingSequences(edgeCode)
 	if ls3 == nil || ls3.Capacity != 2 {
 		t.Fatalf("版本变化后应重新加载，capacity = %v", ls3)
+	}
+}
+
+// 结批后同批号的落筒必须被拒绝：结批是"这批不再产出"的事实，
+// 继续入库会让批次产量与实物、报表长期对不上。
+func TestProcessDoffing_RejectsEndedLot(t *testing.T) {
+	db := testProductionDB(t)
+	line := model.ProductionLine{Code: "L01", Status: "running", ProductType: "FDY"}
+	if err := db.Create(&line).Error; err != nil {
+		t.Fatalf("seed line: %v", err)
+	}
+	lot := model.Lot{Code: "LOT-END", Status: "completed", EndLot: true}
+	if err := db.Create(&lot).Error; err != nil {
+		t.Fatalf("seed lot: %v", err)
+	}
+
+	svc := NewProductionService(db)
+	if _, err := svc.ProcessDoffing(line.ID, lot.ID, "L01/W1/left", 1, 8, time.Now()); err == nil {
+		t.Fatal("已结批的批次不得再接收落筒")
+	}
+
+	var n int64
+	db.Model(&model.Doffing{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("拒绝后不应落库，实际 %d 条落筒", n)
+	}
+	db.Model(&model.Bobbin{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("拒绝后不应生成丝饼，实际 %d 个", n)
+	}
+}
+
+// 批次不存在时报错，而不是用空批号生成一批无法追溯的丝饼。
+func TestProcessDoffing_RejectsUnknownLot(t *testing.T) {
+	db := testProductionDB(t)
+	line := model.ProductionLine{Code: "L01", Status: "running", ProductType: "FDY"}
+	if err := db.Create(&line).Error; err != nil {
+		t.Fatalf("seed line: %v", err)
+	}
+
+	svc := NewProductionService(db)
+	if _, err := svc.ProcessDoffing(line.ID, 999999, "L01/W1/left", 1, 8, time.Now()); err == nil {
+		t.Fatal("批次不存在时应报错")
+	}
+	var n int64
+	db.Model(&model.Doffing{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("拒绝后不应落库，实际 %d 条落筒", n)
 	}
 }

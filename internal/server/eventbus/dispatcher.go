@@ -90,6 +90,12 @@ func (d *Dispatcher) enqueueERP(table string, recordID int64, payload any) {
 func (d *Dispatcher) Dispatch(event types.EdgeEvent) {
 	switch event.EventType {
 	case protocol.EventDoffing:
+		// 模块开关是现场"停用该功能"的唯一手段：只隐藏页面、数据继续入库
+		// 等于开关没关（结批与计产都会被污染）。
+		if !d.modules.Winding {
+			logger.L.Debugw("winding module disabled, skipping", "type", event.EventType)
+			return
+		}
 		d.handleDoffing(event)
 	case protocol.EventTrolleyLoaded:
 		d.handleTrolleyLoaded(event)

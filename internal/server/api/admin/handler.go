@@ -3,6 +3,7 @@ package admin
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"os"
 	"strconv"
 
@@ -143,6 +144,21 @@ func (h *Handler) updateModules(c *gin.Context) {
 	var m config.Modules
 	if err := c.ShouldBindJSON(&m); err != nil {
 		c.JSON(400, types.Response{Code: 400, Message: err.Error()})
+		return
+	}
+	// 落库：只改进程内字段时重启即回退 project.yaml，现场改一次还得再改一次。
+	raw, err := json.Marshal(m)
+	if err != nil {
+		c.JSON(500, types.Response{Code: 500, Message: "序列化模块开关失败"})
+		return
+	}
+	if err := h.svc.UpdateSettings([]model.SystemSetting{{
+		Key:         service.ModuleSettingKey,
+		Value:       string(raw),
+		Category:    "system",
+		Description: "功能模块开关（JSON）",
+	}}); err != nil {
+		c.JSON(500, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
 	h.cfg.Modules = m

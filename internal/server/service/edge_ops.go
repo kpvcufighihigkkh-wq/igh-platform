@@ -393,7 +393,8 @@ func (s *EdgeOpService) applyTrolleyLoad(tx *gorm.DB, edgeID string, in OpsInput
 	prod.SetGeometry(NewSiteGeometry(tx))
 	trolley, err := prod.LoadTrolley(edgeID, p.Number, p.RFID, lotID, line.ID, ids)
 	if err != nil {
-		if errors.Is(err, ErrTrolleyIdentityConflict) {
+		// 身份矛盾与"没有可装丝饼"都需要现场看一眼，重试不会自行变好。
+		if errors.Is(err, ErrTrolleyIdentityConflict) || errors.Is(err, ErrTrolleyNoBobbins) {
 			return conflictOutcome(err.Error())
 		}
 		return retryableOutcome(err.Error())

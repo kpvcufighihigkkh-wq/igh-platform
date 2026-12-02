@@ -59,6 +59,8 @@ func main() {
 		log.Fatalf("auto migrate: %v", err)
 	}
 	database.Seed(db)
+	// 模块开关以库里保存的为准：管理端改过后重启仍生效，而不是回退配置文件。
+	service.LoadModuleOverrides(db, &cfg.Modules)
 	logger.L.Info("database connected and migrated")
 
 	hub := ws.NewHub()
