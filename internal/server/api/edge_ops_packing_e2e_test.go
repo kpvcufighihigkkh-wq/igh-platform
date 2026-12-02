@@ -313,3 +313,150 @@ func TestPackingOrder_EndToEnd(t *testing.T) {
 		t.Fatalf("早到完成后的订单 = %+v", early)
 	}
 }
+
+// TestPalletComplete_EndToEnd 走完整的手工落垛链路：
+// 边端建单（本地库 + outbox 同事务）→ Flush → 中心有单 → 边端 POST /pallets/complete
+// → Flush → 中心垛带 packing_order_id 且进度累加 → 重放不重复累加。
+//
+// 与 PLC 出垛通道（packing_complete 事件）不同，手工补录走 op 通道；
+// 两条入口最终都落到中心同一个 processPackingCompleteTx，语义必须一致。
+func TestPalletComplete_EndToEnd(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const edgeID = "edge-pallet-e2e"
+	const apiKey = "plt-test-key"
+
+	// ---------- 中心 ----------
+	center := openE2EDB(t, "plt_center")
+	if err := center.AutoMigrate(&model.Lot{}, &model.PackingOrder{},
+		&model.Pallet{}, &model.EdgeOp{}); err != nil {
+		t.Fatalf("center migrate: %v", err)
+	}
+	centerLot := model.Lot{Code: "LOT-PLT-E2E", Status: "active"}
+	if err := center.Create(&centerLot).Error; err != nil {
+		t.Fatalf("seed center lot: %v", err)
+	}
+
+	cr := gin.New()
+	cr.Group("/api/v1/edge").Use(func(c *gin.Context) {
+		if c.GetHeader("X-API-Key") != apiKey {
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+		c.Next()
+	}).POST("/ops/batch", handleEdgeOpsBatch(center))
+	centerSrv := httptest.NewServer(cr)
+	defer centerSrv.Close()
+
+	// ---------- 边端 ----------
+	edge := openE2EDB(t, "plt_edge")
+	if err := edge.AutoMigrate(&model.Lot{}, &model.PackingOrder{},
+		&model.Pallet{}, &outbox.Op{}); err != nil {
+		t.Fatalf("edge migrate: %v", err)
+	}
+	edgeLot := model.Lot{Code: "LOT-PLT-E2E", Status: "active"}
+	if err := edge.Create(&edgeLot).Error; err != nil {
+		t.Fatalf("seed edge lot: %v", err)
+	}
+
+	cfg := &config.EdgeConfig{Edge: config.EdgeSection{
+		ID: edgeID, Type: "packaging",
+		Server: config.EdgeServer{URL: centerSrv.URL, APIKey: apiKey},
+	}}
+	cfg.Edge.Line.Code = "L01"
+	transport := edgehandler.NewTransport(cfg)
+	flusher := outbox.NewFlusher(edge, transport, edgeID)
+
+	packP := &packaging.Plugin{}
+	packP.Configure(cfg)
+	pr := gin.New()
+	packP.RegisterRoutes(pr.Group("/api/v1"), edge)
+
+	flush := func(step string) {
+		t.Helper()
+		if _, err := flusher.Flush(); err != nil {
+			t.Fatalf("%s: flush 失败: %v", step, err)
+		}
+	}
+
+	// 1) 边端建单并送达中心。
+	w := e2ePost(t, pr, "/api/v1/packing-orders", map[string]any{
+		"lot_id": edgeLot.ID, "grade_code": "AA", "target_quantity": 48,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("建单 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var createResp struct {
+		Data struct {
+			ID   int64   `json:"id"`
+			Code *string `json:"code"`
+		} `json:"data"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &createResp)
+	if createResp.Data.Code == nil || *createResp.Data.Code == "" {
+		t.Fatalf("边端订单缺少业务编码: %s", w.Body.String())
+	}
+	code := *createResp.Data.Code
+
+	flush("create")
+	var centerOrder model.PackingOrder
+	if err := center.Where("code = ?", code).First(&centerOrder).Error; err != nil {
+		t.Fatalf("中心未落单: %v", err)
+	}
+
+	// 2) 边端手工落垛：带 packing_order_id，同事务入队。
+	w = e2ePost(t, pr, "/api/v1/pallets/complete", map[string]any{
+		"pallet_code": "PLT-E2E-0001", "lot_id": edgeLot.ID, "grade_code": "AA",
+		"bobbin_count": 12, "layers": 3, "total_weight": 37.5,
+		"packing_order_id": createResp.Data.ID,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("落垛 status=%d body=%s", w.Code, w.Body.String())
+	}
+	var op outbox.Op
+	if err := edge.Where("event_type = ?", outbox.EventPalletComplete).First(&op).Error; err != nil {
+		t.Fatalf("未写 pallet.complete op: %v", err)
+	}
+
+	// 3) Flush：中心垛挂到中心订单 id 上，进度累加。
+	flush("pallet")
+	var centerPallet model.Pallet
+	if err := center.Where("code = ?", "PLT-E2E-0001").First(&centerPallet).Error; err != nil {
+		t.Fatalf("中心未落垛: %v", err)
+	}
+	if centerPallet.PackingOrderID == nil || *centerPallet.PackingOrderID != centerOrder.ID {
+		t.Fatalf("中心垛 packing_order_id = %v, want %d", centerPallet.PackingOrderID, centerOrder.ID)
+	}
+	center.First(&centerOrder, centerOrder.ID)
+	if centerOrder.PackedQuantity != 12 {
+		t.Fatalf("中心 packed_quantity = %d, want 12", centerOrder.PackedQuantity)
+	}
+
+	// 4) ack 丢失重传同一条 op：中心回放 applied，不重复累加。
+	if err := outbox.Enqueue(edge, edgeID, outbox.EventPalletComplete, op.BizKey, op.BizRev,
+		json.RawMessage(op.Payload)); err != nil {
+		t.Fatalf("重新入队: %v", err)
+	}
+	flush("pallet replay")
+	center.First(&centerOrder, centerOrder.ID)
+	if centerOrder.PackedQuantity != 12 {
+		t.Fatalf("重传后 packed_quantity = %d, want 12", centerOrder.PackedQuantity)
+	}
+
+	// 5) 不同 op_key 重复补录同一 pallet_code（手工重复点击/另一台边端）：
+	//    业务层按 pallet_code 幂等，仍不二次累加、不新增垛。
+	if err := outbox.Enqueue(edge, edgeID, outbox.EventPalletComplete,
+		op.BizKey, op.BizRev+1, json.RawMessage(op.Payload)); err != nil {
+		t.Fatalf("重复补录入队: %v", err)
+	}
+	flush("pallet duplicate")
+	var palletCount int64
+	center.Model(&model.Pallet{}).Where("code = ?", "PLT-E2E-0001").Count(&palletCount)
+	if palletCount != 1 {
+		t.Fatalf("重复补录后垛行数 = %d, want 1", palletCount)
+	}
+	center.First(&centerOrder, centerOrder.ID)
+	if centerOrder.PackedQuantity != 12 {
+		t.Fatalf("重复补录后 packed_quantity = %d, want 12（不得二次累加）", centerOrder.PackedQuantity)
+	}
+}

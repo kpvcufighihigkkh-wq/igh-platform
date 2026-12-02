@@ -31,7 +31,7 @@ func TestMain(m *testing.M) {
 
 // fakePLC 记录回写，供断言 Ack。
 type fakePLC struct {
-	dev   config.PLCDevice
+	dev    config.PLCDevice
 	writes []fakeWrite
 }
 
@@ -67,7 +67,7 @@ func newPackagingTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { sqlDB.Close() })
 
 	if err := db.AutoMigrate(&model.Pallet{}, &model.PalletBobbin{},
-		&model.Lot{}, &model.Bobbin{}); err != nil {
+		&model.Lot{}, &model.Bobbin{}, &model.PackingOrder{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -441,6 +441,116 @@ func TestPalletizer_AttachesBobbinsInPacking(t *testing.T) {
 		if ids[i] != want[i] {
 			t.Errorf("bobbin_ids[%d] = %d, want %d", i, ids[i], want[i])
 		}
+	}
+}
+
+// TestPalletizer_PackingOrderAttribution 验证归属包装单的判定规则。
+//
+// 规则：只有"该批次恰好一张 in_progress 单且带业务编码"时才带
+// packing_order_code；0 张、≥2 张、唯一单没有编码都不带。
+// 宁可少挂，不可挂错——挂错单会让统计与追溯都错，而且很难被发现。
+func TestPalletizer_PackingOrderAttribution(t *testing.T) {
+	sptr := func(s string) *string { return &s }
+
+	cases := []struct {
+		name   string
+		orders []struct {
+			code   *string
+			status string
+		}
+		wantCode string
+	}{
+		{
+			name:     "no in_progress order",
+			wantCode: "",
+		},
+		{
+			name: "single in_progress order with code",
+			orders: []struct {
+				code   *string
+				status string
+			}{{code: sptr("PK-ATTR-0001"), status: "in_progress"}},
+			wantCode: "PK-ATTR-0001",
+		},
+		{
+			name: "two in_progress orders cannot be attributed",
+			orders: []struct {
+				code   *string
+				status string
+			}{
+				{code: sptr("PK-ATTR-0001"), status: "in_progress"},
+				{code: sptr("PK-ATTR-0002"), status: "in_progress"},
+			},
+			wantCode: "",
+		},
+		{
+			name: "single in_progress order without code",
+			orders: []struct {
+				code   *string
+				status string
+			}{{code: nil, status: "in_progress"}},
+			wantCode: "",
+		},
+		{
+			// pending 不算进行中：只有它时不能挂单。
+			name: "only pending orders are not attributed",
+			orders: []struct {
+				code   *string
+				status string
+			}{{code: sptr("PK-ATTR-0001"), status: "pending"}},
+			wantCode: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newPackagingTestDB(t)
+			plc := &fakePLC{dev: palletizerDevice()}
+			c := newController(t, db, plc)
+
+			lot := model.Lot{Code: "HX-2026-001", Status: "active"}
+			if err := db.Create(&lot).Error; err != nil {
+				t.Fatalf("seed lot: %v", err)
+			}
+			for _, o := range tc.orders {
+				order := model.PackingOrder{Code: o.code, LotID: lot.ID,
+					GradeCode: "AA", TargetQuantity: 48, Status: o.status}
+				if err := db.Create(&order).Error; err != nil {
+					t.Fatalf("seed order: %v", err)
+				}
+			}
+
+			if got := c.openPackingOrderCode("HX-2026-001"); got != tc.wantCode {
+				t.Errorf("openPackingOrderCode = %q, want %q", got, tc.wantCode)
+			}
+
+			// 同一个判定必须体现在出垛事件的 payload 上：
+			// 中心只认这个字段，漏带或多带都会导致挂错/漏挂。
+			var got []types.EdgeEvent
+			c.SetEmit(func(e types.EdgeEvent) { got = append(got, e) })
+			c.HandlePoints("palletizer-13", map[string]any{
+				"event_type": "plc_points",
+				"values": points(plc.dev, map[string]any{
+					fieldPalletComplete: 1,
+					fieldLotCode:        "HX-2026-001",
+					fieldBobbinCount:    48,
+				}),
+			})
+			if len(got) != 1 {
+				t.Fatalf("事件数 = %d, want 1", len(got))
+			}
+			raw, present := got[0].Payload["packing_order_code"]
+			if tc.wantCode == "" {
+				if present {
+					t.Errorf("payload 不应带 packing_order_code，实际 = %v", raw)
+				}
+				return
+			}
+			gotCode, _ := raw.(string)
+			if !present || gotCode != tc.wantCode {
+				t.Errorf("payload packing_order_code = %v, want %q", raw, tc.wantCode)
+			}
+		})
 	}
 }
 

@@ -449,8 +449,10 @@ func TestProcessBatch_PalletCompleteByOrderCode(t *testing.T) {
 	}
 }
 
-// 包装单未到中心时不能丢垛：按无归属落库，等单到了再人工补挂。
-func TestProcessBatch_PalletCompleteUnknownOrderKeepsPallet(t *testing.T) {
+// 包装单未到中心时必须 retryable：落垛 op 与建单 op 同队列、建单在前，
+// 查不到说明建单还没送达。若此时按"无归属"落库，op 变 applied 后
+// 同 op_key 重放只回放结果，这垛就永久失去归属，且没有补挂通道。
+func TestProcessBatch_PalletCompleteUnknownOrderRetryable(t *testing.T) {
 	db := opTestDB(t)
 	lot := model.Lot{Code: "LOT1", Status: "active"}
 	db.Create(&lot)
@@ -464,15 +466,14 @@ func TestProcessBatch_PalletCompleteUnknownOrderKeepsPallet(t *testing.T) {
 			"bobbin_count": 6, "layers": 2, "packing_order_code": "PK-missing",
 		}),
 	}})
-	if res[0].Status != OpApplied {
+	if res[0].Status != OpRetryable || !res[0].Retryable {
 		t.Fatalf("results = %+v", res)
 	}
-	var p model.Pallet
-	if err := db.Where("code = ?", "PLT-9").First(&p).Error; err != nil {
-		t.Fatalf("栈板未落库: %v", err)
-	}
-	if p.PackingOrderID != nil {
-		t.Fatalf("未知单不应挂归属，实际 = %v", p.PackingOrderID)
+	var palletCount, opCount int64
+	db.Model(&model.Pallet{}).Count(&palletCount)
+	db.Model(&model.EdgeOp{}).Count(&opCount)
+	if palletCount != 0 || opCount != 0 {
+		t.Fatalf("retryable 不应落库: pallet=%d edge_op=%d", palletCount, opCount)
 	}
 }
 

@@ -31,7 +31,8 @@ func newPackingOrderTestDB(t *testing.T) *gorm.DB {
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { sqlDB.Close() })
 
-	if err := db.AutoMigrate(&model.Lot{}, &model.PackingOrder{}, &model.Pallet{}, &outbox.Op{}); err != nil {
+	if err := db.AutoMigrate(&model.Lot{}, &model.PackingOrder{}, &model.PickingOrder{},
+		&model.Pallet{}, &outbox.Op{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -329,6 +330,7 @@ func TestCompletePackingOrder_RejectsMissingCode(t *testing.T) {
 	}
 }
 
+// palletRouter 只跑落垛接口。
 func palletRouter(db *gorm.DB, edgeID string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	h := &handler{db: db, edgeID: edgeID}
@@ -396,4 +398,76 @@ func TestCompletePacking_EnqueuesPalletWithOrderCode(t *testing.T) {
 	if n := countOps(t, db, outbox.EventPalletComplete); n != 1 {
 		t.Fatalf("pallet.complete op 行数 = %d, want 1", n)
 	}
+}
+
+// orderStateRouter 注册领料单/包装单的状态流转接口。
+func orderStateRouter(db *gorm.DB, edgeID string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	h := &handler{db: db, edgeID: edgeID}
+	r := gin.New()
+	r.PUT("/picking-orders/:id/start", h.startPickingOrder)
+	r.PUT("/picking-orders/:id/complete", h.completePickingOrder)
+	r.PUT("/packing-orders/:id/start", h.startPackingOrder)
+	r.PUT("/packing-orders/:id/complete", h.completePackingOrder)
+	return r
+}
+
+// TestOrderStateConflict_Returns409 验证状态不符统一返回 409。
+//
+// 与中心 writeOrderError 口径一致：400 表示"请求本身有问题"，
+// 而这里请求完全合法，只是订单状态已经被另一端改过，
+// 客户端应刷新后重试，而不是检查自己的请求格式。
+func TestOrderStateConflict_Returns409(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-STATE", Status: "active"}
+	db.Create(&lot)
+	r := orderStateRouter(db, "edge-state")
+
+	t.Run("picking start twice", func(t *testing.T) {
+		po := model.PickingOrder{LotID: lot.ID, Status: "pending"}
+		db.Create(&po)
+
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/start", po.ID), nil); w.Code != http.StatusOK {
+			t.Fatalf("首次开始 status = %d, body = %s", w.Code, w.Body.String())
+		}
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/start", po.ID), nil); w.Code != http.StatusConflict {
+			t.Fatalf("重复开始 status = %d, want 409, body = %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("picking complete before start", func(t *testing.T) {
+		po := model.PickingOrder{LotID: lot.ID, Status: "pending"}
+		db.Create(&po)
+
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/complete", po.ID), nil); w.Code != http.StatusConflict {
+			t.Fatalf("pending 直接完成 status = %d, want 409, body = %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("picking complete twice", func(t *testing.T) {
+		po := model.PickingOrder{LotID: lot.ID, Status: "pending"}
+		db.Create(&po)
+		doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/start", po.ID), nil)
+
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/complete", po.ID), nil); w.Code != http.StatusOK {
+			t.Fatalf("首次完成 status = %d, body = %s", w.Code, w.Body.String())
+		}
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/picking-orders/%d/complete", po.ID), nil); w.Code != http.StatusConflict {
+			t.Fatalf("重复完成 status = %d, want 409, body = %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("packing start twice", func(t *testing.T) {
+		code := "PK-STATE-0001"
+		order := model.PackingOrder{Code: &code, LotID: lot.ID, GradeCode: "AA",
+			TargetQuantity: 48, Status: "pending"}
+		db.Create(&order)
+
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/start", order.ID), nil); w.Code != http.StatusOK {
+			t.Fatalf("首次开始 status = %d, body = %s", w.Code, w.Body.String())
+		}
+		if w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/start", order.ID), nil); w.Code != http.StatusConflict {
+			t.Fatalf("重复开始 status = %d, want 409, body = %s", w.Code, w.Body.String())
+		}
+	})
 }

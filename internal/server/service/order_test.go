@@ -419,3 +419,48 @@ func TestProcessPackingComplete_ProgressAddsOnce(t *testing.T) {
 		t.Errorf("packed_quantity = %d, want 24（重复提交不得重复累加）", got.PackedQuantity)
 	}
 }
+
+// 先落垛、后建单：当时无归属的垛在后续补录时回填归属，进度只累加一次。
+//
+// 这条路径用于"PLC 事件先到、包装单后到"以及历史无归属垛的补救：
+// 重复上报同一 pallet_code 不得把进度加两遍。
+func TestProcessPackingComplete_BackfillsUnownedPallet(t *testing.T) {
+	db := newPackingTestDB(t)
+	svc := NewOrderService(db)
+
+	code := "PK-center-261130-9001"
+	order := model.PackingOrder{Code: &code, LotID: 1, GradeCode: "AA",
+		TargetQuantity: 48, Status: "in_progress"}
+	if err := db.Create(&order).Error; err != nil {
+		t.Fatalf("seed order: %v", err)
+	}
+	db.Create(&model.Pallet{Code: "PLT-B1", LotID: 1, BobbinCount: 12, Status: "created"})
+
+	req := PackingCompleteRequest{
+		PalletCode: "PLT-B1", LotID: 1, GradeCode: "AA", BobbinCount: 12,
+		PackingOrderID: &order.ID,
+	}
+	if _, err := svc.ProcessPackingComplete(req); err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+
+	var p model.Pallet
+	db.Where("code = ?", "PLT-B1").First(&p)
+	if p.PackingOrderID == nil || *p.PackingOrderID != order.ID {
+		t.Fatalf("回填后归属 = %v, want %d", p.PackingOrderID, order.ID)
+	}
+	var reloaded model.PackingOrder
+	db.First(&reloaded, order.ID)
+	if reloaded.PackedQuantity != 12 {
+		t.Fatalf("packed_quantity = %d, want 12", reloaded.PackedQuantity)
+	}
+
+	// 再次补录：已归属，不得重复累加。
+	if _, err := svc.ProcessPackingComplete(req); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	db.First(&reloaded, order.ID)
+	if reloaded.PackedQuantity != 12 {
+		t.Fatalf("重放后 packed_quantity = %d, want 12", reloaded.PackedQuantity)
+	}
+}
