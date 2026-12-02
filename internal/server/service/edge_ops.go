@@ -199,6 +199,8 @@ func (s *EdgeOpService) apply(tx *gorm.DB, edgeID string, in OpsInput) applyOutc
 		return s.applyWarehouseOut(tx, in)
 	case "packing_order.create":
 		return s.applyPackingOrderCreate(tx, in)
+	case "packing_order.start":
+		return s.applyPackingOrderStart(tx, in)
 	case "packing_order.complete":
 		return s.applyPackingOrderComplete(tx, in)
 	case "pallet.complete":
@@ -649,6 +651,74 @@ func (s *EdgeOpService) applyPackingOrderCreate(tx *gorm.DB, in OpsInput) applyO
 		return retryableOutcome(err.Error())
 	}
 	return appliedOutcome(map[string]any{"packing_order_id": order.ID, "code": code})
+}
+
+// applyPackingOrderStart 把订单置为在制。
+//
+// 与 complete 一样允许先于 create 到达（retryable，不写 edge_ops）：
+// 三条事实共用一条 outbox，重装/重传后不保证顺序，只能"订单不存在就等"。
+// 已完成订单收到 start 只回放 applied：完成是终态，晚到的开工事实
+// 不能把状态回退成 in_progress，否则进度与完成时间都会失去意义。
+func (s *EdgeOpService) applyPackingOrderStart(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		Code      string `json:"code"`
+		StartedAt string `json:"started_at"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	code := strings.TrimSpace(p.Code)
+	if code == "" {
+		return deadOutcome("code required")
+	}
+
+	var order model.PackingOrder
+	if err := tx.Where("code = ?", code).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return retryableOutcome("packing order not found: " + code)
+		}
+		return retryableOutcome(err.Error())
+	}
+	if order.Status == "completed" {
+		return appliedOutcome(map[string]any{
+			"packing_order_id": order.ID, "code": code, "status": "completed",
+		})
+	}
+	if order.Status == "in_progress" {
+		// 已开工即事实，重复开始不覆盖首次开工时间。
+		return appliedOutcome(map[string]any{
+			"packing_order_id": order.ID, "code": code, "status": "in_progress",
+		})
+	}
+
+	startedAt := time.Now()
+	if p.StartedAt != "" {
+		ts, err := time.Parse(time.RFC3339, p.StartedAt)
+		if err != nil {
+			return deadOutcome("invalid started_at: " + p.StartedAt)
+		}
+		startedAt = ts
+	}
+	// 条件更新兜住并发：期间若被 complete 抢先，这里不能把状态写回去。
+	res := tx.Model(&model.PackingOrder{}).
+		Where("id = ? AND status = ?", order.ID, "pending").
+		Updates(map[string]any{"status": "in_progress", "started_at": startedAt})
+	if res.Error != nil {
+		return retryableOutcome(res.Error.Error())
+	}
+	if res.RowsAffected == 0 {
+		// 被并发的 complete 抢先：回放实际状态，不谎报 in_progress。
+		var after model.PackingOrder
+		if err := tx.Select("id", "status").First(&after, order.ID).Error; err != nil {
+			return retryableOutcome(err.Error())
+		}
+		return appliedOutcome(map[string]any{
+			"packing_order_id": after.ID, "code": code, "status": after.Status,
+		})
+	}
+	return appliedOutcome(map[string]any{
+		"packing_order_id": order.ID, "code": code, "status": "in_progress",
+	})
 }
 
 // applyPackingOrderComplete 置订单完成。

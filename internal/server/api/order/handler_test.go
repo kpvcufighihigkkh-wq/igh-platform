@@ -124,4 +124,33 @@ func TestPackingOrderAPI_RepeatStartConflict(t *testing.T) {
 	}
 }
 
+// 中心包装单完成接口：合法完成 200，重复完成与未知 id 均 409。
+func TestPackingOrderAPI_Complete(t *testing.T) {
+	r, db := newOrderTestRouter(t)
+	o := model.PackingOrder{PalletizerID: 13, LotID: 1, GradeCode: "AA", TargetQuantity: 48, Status: "in_progress"}
+	db.Create(&o)
+
+	if code, resp := call(t, r, "/api/packing-orders/"+itoa(o.ID)+"/complete"); code != http.StatusOK {
+		t.Fatalf("complete code = %d, want 200, resp=%+v", code, resp)
+	}
+	var got model.PackingOrder
+	db.First(&got, o.ID)
+	if got.Status != "completed" || got.CompletedAt == nil {
+		t.Fatalf("order = %+v，want completed 且 completed_at 非空", got)
+	}
+	if code, resp := call(t, r, "/api/packing-orders/"+itoa(o.ID)+"/complete"); code != http.StatusConflict {
+		t.Fatalf("重复 complete code = %d, want 409, resp=%+v", code, resp)
+	}
+	if code, resp := call(t, r, "/api/packing-orders/404404/complete"); code != http.StatusConflict {
+		t.Fatalf("未知 id complete code = %d, want 409, resp=%+v", code, resp)
+	}
+
+	// pending 不能直接完成：必须先开始，否则会留下“未开工却有完成时间”的单。
+	pending := model.PackingOrder{PalletizerID: 13, LotID: 1, GradeCode: "AA", TargetQuantity: 48, Status: "pending"}
+	db.Create(&pending)
+	if code, resp := call(t, r, "/api/packing-orders/"+itoa(pending.ID)+"/complete"); code != http.StatusConflict {
+		t.Fatalf("pending complete code = %d, want 409, resp=%+v", code, resp)
+	}
+}
+
 func itoa(v int64) string { return strconv.FormatInt(v, 10) }

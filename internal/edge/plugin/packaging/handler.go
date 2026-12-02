@@ -137,6 +137,7 @@ var (
 	errPackingCompleted  = errors.New("包装单已完成")
 	errPackingNoCode     = errors.New("包装单缺少业务编码")
 	errPackingBadState   = errors.New("包装单当前状态不允许完成")
+	errPackingNotPending = errors.New("包装单当前状态不允许开始")
 )
 
 // createPackingOrder 在边端建单。
@@ -298,19 +299,63 @@ func isDuplicateKey(err error) bool {
 		strings.Contains(msg, "already exists")
 }
 
+// startPackingOrder 开工一张包装单。
+//
+// 本地 pending→in_progress 与 start 上行必须同事务：
+// 现场看到"已开工"而中心永远停在 pending，两端对"在制单"的判断就会长期分叉，
+// 而且没有对账通道能自动补上。条件更新保证重复点击只成功一次；
+// 命中 0 行按 409 返回（与 complete 一致），不产生第二条 op。
 func (h *handler) startPackingOrder(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	now := time.Now()
-	result := h.db.Model(&model.PackingOrder{}).Where("id = ? AND status = ?", id, "pending").Updates(map[string]any{
-		"status":     "in_progress",
-		"started_at": now,
-	})
-	if result.RowsAffected == 0 {
-		// 与 startPickingOrder 同一口径：状态不符是冲突而不是请求错误。
-		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "order not in pending status"})
+	if id <= 0 {
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "非法订单 id"})
 		return
 	}
-	c.JSON(http.StatusOK, types.Response{Code: 0})
+
+	now := time.Now()
+	var code string
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var order model.PackingOrder
+		if err := tx.First(&order, id).Error; err != nil {
+			return err
+		}
+		if order.Code == nil || strings.TrimSpace(*order.Code) == "" {
+			// 存量单没有编码就无法生成跨端业务键，不能发一条空 code 的操作。
+			return errPackingNoCode
+		}
+		code = strings.TrimSpace(*order.Code)
+
+		result := tx.Model(&model.PackingOrder{}).
+			Where("id = ? AND status = ?", id, "pending").
+			Updates(map[string]any{"status": "in_progress", "started_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			// 已完成/已开工/被另一端改过：与 complete 同一口径返回 409，
+			// 且不再入队——重传一条 start 对中心没有新事实。
+			return errPackingNotPending
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPackingOrderStart, code, 2, map[string]any{
+			"code":       code,
+			"started_at": now.Format(time.RFC3339),
+			"status":     "in_progress",
+		})
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "订单不存在"})
+		case errors.Is(err, errPackingNoCode),
+			errors.Is(err, errPackingNotPending):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
+		return
+	}
+	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{"id": id, "code": code, "status": "in_progress"}})
 }
 
 func (h *handler) listPallets(c *gin.Context) {

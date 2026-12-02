@@ -183,7 +183,7 @@ func TestProcessPackingComplete_LinksBobbins(t *testing.T) {
 
 // TestProcessPackingComplete_RejectsEmptyCode 验证空编码被拒。
 //
-// 空编码会撞上"栈板编码为空"的校验，而不是静默写一条 code='' 的记录。
+// 空编码会撞上"栈板编码为空"的校验，而不是静默写一条 code="" 的记录。
 func TestProcessPackingComplete_RejectsEmptyCode(t *testing.T) {
 	db := newPackingTestDB(t)
 	svc := NewOrderService(db)
@@ -327,6 +327,43 @@ func TestStartPackingOrder_RepeatRejected(t *testing.T) {
 	}
 	if err := svc.StartPackingOrder(404404); !errors.Is(err, ErrOrderStateConflict) {
 		t.Fatalf("未知 id error = %v, want ErrOrderStateConflict", err)
+	}
+}
+
+// TestCompletePackingOrder_Transitions 验证包装单完成：合法流转成功、重复与未知 id 均返回冲突。
+//
+// 与拣选单共用 ErrOrderStateConflict：RowsAffected==0 不能当成成功，
+// 否则现场重复点击会看到"完成成功"而实际没有任何写入。
+func TestCompletePackingOrder_Transitions(t *testing.T) {
+	db := newPackingTestDB(t)
+	o := model.PackingOrder{PalletizerID: 13, LotID: 1, GradeCode: "AA", TargetQuantity: 48, Status: "in_progress"}
+	if err := db.Create(&o).Error; err != nil {
+		t.Fatalf("seed packing order: %v", err)
+	}
+	svc := NewOrderService(db)
+
+	if err := svc.CompletePackingOrder(o.ID); err != nil {
+		t.Fatalf("in_progress→completed 失败: %v", err)
+	}
+	var got model.PackingOrder
+	db.First(&got, o.ID)
+	if got.Status != "completed" || got.CompletedAt == nil {
+		t.Fatalf("order = %+v，want completed 且 completed_at 非空", got)
+	}
+	if err := svc.CompletePackingOrder(o.ID); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("重复完成 error = %v, want ErrOrderStateConflict", err)
+	}
+	if err := svc.CompletePackingOrder(404404); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("未知 id error = %v, want ErrOrderStateConflict", err)
+	}
+
+	// pending 不能直接完成：必须先在制，否则“完成时间”会出现在从未开工的单上。
+	pending := model.PackingOrder{PalletizerID: 13, LotID: 1, GradeCode: "AA", TargetQuantity: 48, Status: "pending"}
+	if err := db.Create(&pending).Error; err != nil {
+		t.Fatalf("seed pending order: %v", err)
+	}
+	if err := svc.CompletePackingOrder(pending.ID); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("pending→completed error = %v, want ErrOrderStateConflict", err)
 	}
 }
 

@@ -29,6 +29,7 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, mw ...gin.HandlerFunc) {
 	g.GET("/packing-orders", h.listPackingOrders)
 	g.POST("/packing-orders", h.createPackingOrder)
 	g.PUT("/packing-orders/:id/start", h.startPackingOrder)
+	g.PUT("/packing-orders/:id/complete", h.completePackingOrder)
 
 	g.GET("/pallets", h.listPallets)
 }
@@ -107,6 +108,15 @@ func (h *Handler) createPackingOrder(c *gin.Context) {
 func (h *Handler) startPackingOrder(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err := h.svc.StartPackingOrder(id); err != nil {
+		writeOrderError(c, err)
+		return
+	}
+	c.JSON(200, types.Response{Code: 0})
+}
+
+func (h *Handler) completePackingOrder(c *gin.Context) {
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err := h.svc.CompletePackingOrder(id); err != nil {
 		writeOrderError(c, err)
 		return
 	}

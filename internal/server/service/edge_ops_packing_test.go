@@ -264,6 +264,132 @@ func TestProcessBatch_PackingOrderCompleteReplay(t *testing.T) {
 	}
 }
 
+func startOp(t *testing.T, edgeID, code string, occurred time.Time) OpsInput {
+	t.Helper()
+	return OpsInput{
+		OpKey:      edgeID + "|packing_order.start|" + code + "|2",
+		EventType:  "packing_order.start",
+		BizKey:     code,
+		BizRev:     2,
+		OccurredAt: occurred,
+		Payload: mustJSON(t, map[string]any{
+			"code":       code,
+			"started_at": occurred.Format(time.RFC3339),
+			"status":     "in_progress",
+		}),
+	}
+}
+
+// 中心应用开始事实：pending→in_progress 且写 started_at。
+func TestProcessBatch_PackingOrderStartApplied(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Lot{Code: "LOT-S-1", Status: "active"})
+	occurred := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	code := "PK-edge-s1-261130-0001"
+	svc := NewEdgeOpService(db)
+
+	if got := svc.ProcessBatch("edge-s1", []OpsInput{createOp(t, "edge-s1", code, "LOT-S-1", 48, occurred)}); got[0].Status != OpApplied {
+		t.Fatalf("create = %+v", got)
+	}
+	got := svc.ProcessBatch("edge-s1", []OpsInput{startOp(t, "edge-s1", code, occurred.Add(time.Hour))})
+	if len(got) != 1 || got[0].Status != OpApplied {
+		t.Fatalf("start = %+v", got)
+	}
+
+	var order model.PackingOrder
+	if err := db.Where("code = ?", code).First(&order).Error; err != nil {
+		t.Fatalf("订单不存在: %v", err)
+	}
+	if order.Status != "in_progress" || order.StartedAt == nil {
+		t.Fatalf("order = %+v，want in_progress 且 started_at 非空", order)
+	}
+	if order.StartedAt.Unix() != occurred.Add(time.Hour).Unix() {
+		t.Fatalf("started_at = %v, want %v", order.StartedAt, occurred.Add(time.Hour))
+	}
+}
+
+// 重复开始（不同 op_key）只回放 applied，不得把 started_at 改成后到的时间。
+func TestProcessBatch_PackingOrderStartReplayKeepsStartedAt(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Lot{Code: "LOT-S-2", Status: "active"})
+	occurred := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	code := "PK-edge-s2-261130-0001"
+	svc := NewEdgeOpService(db)
+	svc.ProcessBatch("edge-s2", []OpsInput{createOp(t, "edge-s2", code, "LOT-S-2", 48, occurred)})
+
+	first := startOp(t, "edge-s2", code, occurred.Add(time.Hour))
+	if got := svc.ProcessBatch("edge-s2", []OpsInput{first}); got[0].Status != OpApplied {
+		t.Fatalf("start = %+v", got)
+	}
+	var order model.PackingOrder
+	db.Where("code = ?", code).First(&order)
+	startedAt := *order.StartedAt
+
+	second := startOp(t, "edge-s2", code, occurred.Add(5*time.Hour))
+	second.OpKey = "edge-s2|packing_order.start|" + code + "|2b"
+	if got := svc.ProcessBatch("edge-s2", []OpsInput{second}); got[0].Status != OpApplied {
+		t.Fatalf("重复开始应 applied, got %+v", got)
+	}
+	db.Where("code = ?", code).First(&order)
+	if !order.StartedAt.Equal(startedAt) {
+		t.Fatalf("started_at 被覆盖: %v -> %v", startedAt, order.StartedAt)
+	}
+}
+
+// 开始先于建单到达：retryable，不写 edge_ops；建单到位后可继续应用。
+func TestProcessBatch_PackingOrderStartBeforeCreate(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Lot{Code: "LOT-S-3", Status: "active"})
+	occurred := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	code := "PK-edge-s3-261130-0001"
+	svc := NewEdgeOpService(db)
+
+	got := svc.ProcessBatch("edge-s3", []OpsInput{startOp(t, "edge-s3", code, occurred)})
+	if !got[0].Retryable || got[0].Status != OpRetryable {
+		t.Fatalf("开始先到应 retryable, got %+v", got)
+	}
+	var n int64
+	db.Model(&model.EdgeOp{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("edge_ops 行数 = %d, want 0", n)
+	}
+
+	svc.ProcessBatch("edge-s3", []OpsInput{createOp(t, "edge-s3", code, "LOT-S-3", 48, occurred)})
+	got = svc.ProcessBatch("edge-s3", []OpsInput{startOp(t, "edge-s3", code, occurred.Add(time.Hour))})
+	if got[0].Status != OpApplied {
+		t.Fatalf("建单到位后 start 应 applied, got %+v", got)
+	}
+	var order model.PackingOrder
+	db.Where("code = ?", code).First(&order)
+	if order.Status != "in_progress" {
+		t.Fatalf("status = %q, want in_progress", order.Status)
+	}
+}
+
+// 已完成订单收到开始事实：只回放 applied，绝不把状态回退成 in_progress。
+func TestProcessBatch_PackingOrderStartAfterCompleteKeepsCompleted(t *testing.T) {
+	db := opTestDB(t)
+	db.Create(&model.Lot{Code: "LOT-S-4", Status: "active"})
+	occurred := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	code := "PK-edge-s4-261130-0001"
+	svc := NewEdgeOpService(db)
+	svc.ProcessBatch("edge-s4", []OpsInput{createOp(t, "edge-s4", code, "LOT-S-4", 48, occurred)})
+	svc.ProcessBatch("edge-s4", []OpsInput{completeOp(t, "edge-s4", code, occurred.Add(time.Hour))})
+
+	got := svc.ProcessBatch("edge-s4", []OpsInput{startOp(t, "edge-s4", code, occurred.Add(2*time.Hour))})
+	if got[0].Status != OpApplied {
+		t.Fatalf("已完成订单收到 start 应回放 applied, got %+v", got)
+	}
+	var order model.PackingOrder
+	db.Where("code = ?", code).First(&order)
+	if order.Status != "completed" || order.CompletedAt == nil {
+		t.Fatalf("已完成订单被回退: %+v", order)
+	}
+	if order.StartedAt != nil {
+		t.Fatalf("已完成订单不应补写 started_at: %v", order.StartedAt)
+	}
+}
+
 // 缺 code / lot_code / target<1 是请求本身永久无效，判 dead 而不是无限重试。
 func TestProcessBatch_PackingOrderInvalidPayloadDead(t *testing.T) {
 	db := opTestDB(t)

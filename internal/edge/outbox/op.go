@@ -19,11 +19,13 @@ const (
 	EventWarehouseIn  = "warehouse.in"
 	EventWarehouseOut = "warehouse.out"
 
-	// 包装单建单 / 完成。与中心 EdgeOpService 的解析分支一一对应：
-	// create 的 biz_key=订单编码、rev=0，complete 的 biz_key=同一编码、rev=1。
-	// 同一编码的两种事实靠 rev 落到不同 op_key，互不覆盖。
+	// 包装单建单 / 开始 / 完成。与中心 EdgeOpService 的解析分支一一对应：
+	// create 的 biz_key=订单编码、rev=0，complete 的 biz_key=同一编码、rev=1，
+	// start 的 biz_key=同一编码、rev=2。同一编码的三种事实靠 rev 落到不同
+	// op_key，互不覆盖；顺序不保证，中心按"查不到就 retryable"等建单先到。
 	EventPackingOrderCreate   = "packing_order.create"
 	EventPackingOrderComplete = "packing_order.complete"
+	EventPackingOrderStart    = "packing_order.start"
 
 	// 手工补录一垛。PLC 出垛走事件通道（packing_complete），
 	// 包装工位页面手工完成走这里：两条入口都要让中心拿到"这垛归属哪张单"，

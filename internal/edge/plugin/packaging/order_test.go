@@ -43,6 +43,7 @@ func packingOrderRouter(db *gorm.DB, edgeID string) *gin.Engine {
 	h := &handler{db: db, edgeID: edgeID}
 	r := gin.New()
 	r.POST("/packing-orders", h.createPackingOrder)
+	r.PUT("/packing-orders/:id/start", h.startPackingOrder)
 	r.PUT("/packing-orders/:id/complete", h.completePackingOrder)
 	return r
 }
@@ -327,6 +328,99 @@ func TestCompletePackingOrder_RejectsMissingCode(t *testing.T) {
 	}
 	if n := countOps(t, db, outbox.EventPackingOrderComplete); n != 0 {
 		t.Fatalf("complete op 行数 = %d, want 0", n)
+	}
+}
+
+// 开始包装单：本地 pending→in_progress 与 start 上行必须同事务。
+//
+// 中心靠 start 事实才知道现场已经开工；只改本地不发，中心会一直停在 pending，
+// 大屏上的"在制"与实际不符。重复开始返回 409，且不得再堆一条 op。
+func TestStartPackingOrder_MarksInProgressAndEnqueues(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-S1", Status: "active"}
+	db.Create(&lot)
+	r := packingOrderRouter(db, "edge-pk-s1")
+
+	w := doJSON(t, r, http.MethodPost, "/packing-orders", map[string]any{
+		"lot_id": lot.ID, "grade_code": "AA", "target_quantity": 48,
+		"code": "PK-edge-pk-s1-261130-0001",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("建单 status = %d, body = %s", w.Code, w.Body.String())
+	}
+	created := decodePackingOrder(t, w)
+
+	w = doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/start", created.Data.ID), nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("开始 status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var order model.PackingOrder
+	db.First(&order, created.Data.ID)
+	if order.Status != "in_progress" || order.StartedAt == nil {
+		t.Fatalf("order = %+v，want in_progress 且 started_at 非空", order)
+	}
+
+	var startOp outbox.Op
+	if err := db.Where("event_type = ?", outbox.EventPackingOrderStart).First(&startOp).Error; err != nil {
+		t.Fatalf("start op 未入队: %v", err)
+	}
+	if startOp.BizKey != "PK-edge-pk-s1-261130-0001" || startOp.BizRev != 2 {
+		t.Fatalf("start op = %+v，want biz_key=编码 rev=2", startOp)
+	}
+	// create=0、start=2 必须落到不同 op_key，不能互相覆盖。
+	var createOp outbox.Op
+	db.Where("event_type = ?", outbox.EventPackingOrderCreate).First(&createOp)
+	if createOp.OpKey == startOp.OpKey {
+		t.Fatalf("create 与 start 的 op_key 相同: %q", startOp.OpKey)
+	}
+
+	var payload struct {
+		Code      string `json:"code"`
+		StartedAt string `json:"started_at"`
+		Status    string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(startOp.Payload), &payload); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	if payload.Code != startOp.BizKey || payload.Status != "in_progress" {
+		t.Fatalf("start payload = %+v", payload)
+	}
+	if _, err := time.Parse(time.RFC3339, payload.StartedAt); err != nil {
+		t.Fatalf("started_at 不是 RFC3339: %q", payload.StartedAt)
+	}
+
+	// 重复开始：409，且不新增 start op。
+	w = doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/start", created.Data.ID), nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("重复开始 status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+	if n := countOps(t, db, outbox.EventPackingOrderStart); n != 1 {
+		t.Fatalf("start op 行数 = %d, want 1", n)
+	}
+}
+
+// 存量单没有业务编码：开始动作无法生成上行键，必须明确拒绝（409），
+// 本地状态也不能改——否则中心永远收不到这次开始事实。
+func TestStartPackingOrder_RejectsMissingCode(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-S2", Status: "active"}
+	db.Create(&lot)
+	legacy := model.PackingOrder{LotID: lot.ID, GradeCode: "A", TargetQuantity: 10, Status: "pending"}
+	db.Create(&legacy)
+	r := packingOrderRouter(db, "edge-pk-s2")
+
+	w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/start", legacy.ID), nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+	var order model.PackingOrder
+	db.First(&order, legacy.ID)
+	if order.Status != "pending" || order.StartedAt != nil {
+		t.Fatalf("存量单被改动: status=%q started_at=%v", order.Status, order.StartedAt)
+	}
+	if n := countOps(t, db, outbox.EventPackingOrderStart); n != 0 {
+		t.Fatalf("start op 行数 = %d, want 0", n)
 	}
 }
 

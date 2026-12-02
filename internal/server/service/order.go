@@ -139,6 +139,18 @@ func (s *OrderService) StartPackingOrder(id int64) error {
 	return checkOrderTransition(res)
 }
 
+// CompletePackingOrder 人工完成一张包装单。
+//
+// 只允许 in_progress→completed：pending 直接完成说明现场漏了开工，
+// 按状态冲突返回比静默补一步更符合"每一步都是现场事实"的语义。
+// 与拣选单共用 ErrOrderStateConflict，HTTP 层据此统一映射 409。
+func (s *OrderService) CompletePackingOrder(id int64) error {
+	now := time.Now()
+	res := s.db.Model(&model.PackingOrder{}).Where("id = ? AND status = ?", id, "in_progress").
+		Updates(map[string]any{"status": "completed", "completed_at": now})
+	return checkOrderTransition(res)
+}
+
 // --- Pallets ---
 
 func (s *OrderService) ListPallets(lotID int64, status string, page, pageSize int) ([]model.Pallet, int64, error) {
