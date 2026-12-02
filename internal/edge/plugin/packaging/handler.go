@@ -431,10 +431,21 @@ func (h *handler) completePacking(c *gin.Context) {
 			}
 		}
 
-		// 本地落库与上行必须同事务：现场看到"这垛记上了"，
-		// 中心迟早也要收到；任何一半成功都会让两端长期不一致。
-		// 手工补录与 PLC 出垛最终都用同一个落垛函数，这里只负责把事实送出去。
-		return outbox.Enqueue(tx, h.edgeID, outbox.EventPalletComplete, req.PalletCode, 0, map[string]any{
+		// 本垛的丝饼明细只上行业务编码：两端的自增 id 不同域，
+		// 中心收到 id 只会把垛关联到别的锭上，而且事后无法发现。
+		// 取同一批次、当前在包装工位的锭，数量以本次上报的锭数为上限——
+		// 上料残留或换批时扫多了，不能全挂到这一垛上。
+		// code 为空的存量锭不参与：空串不是有效业务键，中心按 code 解析时
+		// 还会误命中别的空码行。
+		var bobbinCodes []string
+		if err := tx.Model(&model.Bobbin{}).
+			Where("lot_id = ? AND current_position = ? AND code <> ?", req.LotID, "packing", "").
+			Order("id").Limit(req.BobbinCount).
+			Pluck("code", &bobbinCodes).Error; err != nil {
+			return err
+		}
+
+		payload := map[string]any{
 			"pallet_code":        req.PalletCode,
 			"lot_code":           lot.Code,
 			"grade_code":         req.GradeCode,
@@ -442,7 +453,33 @@ func (h *handler) completePacking(c *gin.Context) {
 			"layers":             req.Layers,
 			"total_weight":       req.TotalWeight,
 			"packing_order_code": orderCode,
-		})
+		}
+		// 取不到明细就不带该字段：中心对"没有明细"的旧语义是只记锭数、
+		// 不建关联；发空数组会把两种状态混在一起。
+		if len(bobbinCodes) > 0 {
+			payload["bobbin_codes"] = bobbinCodes
+
+			// 本垛选中的锭在这里立即置为已上垛，和落垛同一个事务。
+			// 不这样做的话，下一垛仍会把同一批锭当成"在包装工位"再次选中，
+			// 同一锭会同时出现在两块栈板上。rev+1 是本地事实版本：
+			// 防止重启后全量拉取用中心旧值把状态覆盖回 packing。
+			if err := tx.Model(&model.Bobbin{}).
+				Where("lot_id = ? AND code IN ? AND current_position = ?",
+					req.LotID, bobbinCodes, "packing").
+				Updates(map[string]any{
+					"status":           "packed",
+					"current_position": "pallet",
+					"updated_at":       time.Now(),
+					"rev":              gorm.Expr("rev + 1"),
+				}).Error; err != nil {
+				return err
+			}
+		}
+
+		// 本地落库与上行必须同事务：现场看到"这垛记上了"，
+		// 中心迟早也要收到；任何一半成功都会让两端长期不一致。
+		// 手工补录与 PLC 出垛最终都用同一个落垛函数，这里只负责把事实送出去。
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPalletComplete, req.PalletCode, 0, payload)
 	})
 
 	if err != nil {

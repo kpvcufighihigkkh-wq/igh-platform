@@ -81,7 +81,7 @@ func TestRevBump_LocalMarks(t *testing.T) {
 
 		lot := model.Lot{Code: "HX-REV-001", Status: "active"}
 		db.Create(&lot)
-		b := model.Bobbin{LotID: lot.ID, PlaceInWinder: 1, Status: "completed",
+		b := model.Bobbin{Code: "B-REV-001", LotID: lot.ID, PlaceInWinder: 1, Status: "completed",
 			CurrentPosition: "packing", Rev: 3}
 		db.Create(&b)
 

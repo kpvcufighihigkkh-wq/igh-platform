@@ -399,7 +399,10 @@ func TestPalletizer_ConsecutivePalletsGetDistinctCodes(t *testing.T) {
 	}
 }
 
-// TestPalletizer_AttachesBobbinsInPacking 验证带上包装工位上待装的丝饼。
+// TestPalletizer_AttachesBobbinsInPacking 验证带上包装工位上待装的丝饼业务编码。
+//
+// payload 只能带 code，不能带边端自增 id：中心与边端的 id 不同域，
+// 中心拿边端 id 去关联会把垛挂到别的锭上（跨域误关联）。
 func TestPalletizer_AttachesBobbinsInPacking(t *testing.T) {
 	db := newPackagingTestDB(t)
 	plc := &fakePLC{dev: palletizerDevice()}
@@ -407,16 +410,17 @@ func TestPalletizer_AttachesBobbinsInPacking(t *testing.T) {
 
 	lot := model.Lot{Code: "HX-2026-001", Status: "active"}
 	db.Create(&lot)
-	var want []int64
-	for i := 0; i < 3; i++ {
-		b := model.Bobbin{LotID: lot.ID, PlaceInWinder: i + 1,
+	want := []string{"B-PLT-001", "B-PLT-002", "B-PLT-003"}
+	for i, code := range want {
+		b := model.Bobbin{Code: code, LotID: lot.ID, PlaceInWinder: i + 1,
 			Status: "completed", CurrentPosition: "packing"}
 		db.Create(&b)
-		want = append(want, b.ID)
 	}
-	// 不在包装工位的丝饼不该被带上
-	db.Create(&model.Bobbin{LotID: lot.ID, PlaceInWinder: 99,
+	// 不在包装工位的、没有编码的丝饼都不该被带上
+	db.Create(&model.Bobbin{Code: "B-WH-009", LotID: lot.ID, PlaceInWinder: 99,
 		Status: "completed", CurrentPosition: "warehouse"})
+	db.Create(&model.Bobbin{Code: "", LotID: lot.ID, PlaceInWinder: 98,
+		Status: "completed", CurrentPosition: "packing"})
 
 	var got []types.EdgeEvent
 	c.SetEmit(func(e types.EdgeEvent) { got = append(got, e) })
@@ -433,14 +437,28 @@ func TestPalletizer_AttachesBobbinsInPacking(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("事件数 = %d, want 1", len(got))
 	}
-	ids, _ := got[0].Payload["bobbin_ids"].([]int64)
-	if len(ids) != 3 {
-		t.Fatalf("bobbin_ids = %v, want 3 个", ids)
+	codes, _ := got[0].Payload["bobbin_codes"].([]string)
+	if len(codes) != 3 {
+		t.Fatalf("bobbin_codes = %v, want 3 个", codes)
 	}
 	for i := range want {
-		if ids[i] != want[i] {
-			t.Errorf("bobbin_ids[%d] = %d, want %d", i, ids[i], want[i])
+		if codes[i] != want[i] {
+			t.Errorf("bobbin_codes[%d] = %q, want %q", i, codes[i], want[i])
 		}
+	}
+	if _, bad := got[0].Payload["bobbin_ids"]; bad {
+		t.Errorf("payload 不应再带跨域的 bobbin_ids：%v", got[0].Payload["bobbin_ids"])
+	}
+
+	// 本地落垛仍要按 code 回查到本端 id 写关联，否则边端页面看不到锭。
+	var pallet model.Pallet
+	if err := db.Where("code = ?", "12250416130001").First(&pallet).Error; err != nil {
+		t.Fatalf("本地栈板未落库: %v", err)
+	}
+	var links int64
+	db.Model(&model.PalletBobbin{}).Where("pallet_id = ?", pallet.ID).Count(&links)
+	if links != 3 {
+		t.Errorf("本地 pallet_bobbins 行数 = %d, want 3", links)
 	}
 }
 

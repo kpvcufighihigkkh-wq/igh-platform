@@ -28,7 +28,7 @@ func opTestDB(t *testing.T) *gorm.DB {
 		&model.Lot{}, &model.Bobbin{}, &model.WeighingRule{},
 		&model.ProductionLine{}, &model.Doffing{}, &model.Trolley{},
 		&model.Pallet{}, &model.Warehouse{}, &model.WarehouseSlot{},
-		&model.PackingOrder{}, &model.EdgeOp{},
+		&model.PackingOrder{}, &model.PalletBobbin{}, &model.EdgeOp{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -446,6 +446,186 @@ func TestProcessBatch_PalletCompleteByOrderCode(t *testing.T) {
 	db.First(&reloaded, order.ID)
 	if reloaded.PackedQuantity != 12 {
 		t.Fatalf("重放后 packed_quantity = %d, want 12", reloaded.PackedQuantity)
+	}
+}
+
+// 手工落垛带 bobbin_codes：中心按 lot_id + code 解析成本地 id，
+// 写 pallet_bobbins 并把丝饼置为 packed/pallet。
+//
+// 边端发了什么 code，中心就只能按 code 解析——两端的自增 id 不同域，
+// 直接收 id 会把垛挂到别的锭上。
+func TestProcessBatch_PalletCompleteResolvesBobbinCodes(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-1", Status: "active"}
+	db.Create(&lot)
+	db.Create(&model.Bobbin{ID: 11, Code: "B-PLT-1", LotID: lot.ID, CurrentPosition: "packing"})
+	db.Create(&model.Bobbin{ID: 12, Code: "B-PLT-2", LotID: lot.ID, CurrentPosition: "packing"})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|pallet.complete|PLT-B1|0", EventType: "pallet.complete",
+		BizKey: "PLT-B1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"pallet_code": "PLT-B1", "lot_code": "LOT-PLT-1", "grade_code": "AA",
+			"bobbin_count": 2, "layers": 1,
+			"bobbin_codes": []string{"B-PLT-1", "B-PLT-2"},
+		}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res)
+	}
+
+	var pallet model.Pallet
+	if err := db.Where("code = ?", "PLT-B1").First(&pallet).Error; err != nil {
+		t.Fatalf("栈板未落库: %v", err)
+	}
+	var links []model.PalletBobbin
+	if err := db.Where("pallet_id = ?", pallet.ID).Order("bobbin_id").Find(&links).Error; err != nil {
+		t.Fatalf("查关联失败: %v", err)
+	}
+	if len(links) != 2 || links[0].BobbinID != 11 || links[1].BobbinID != 12 {
+		t.Fatalf("pallet_bobbins = %+v, want bobbin 11/12", links)
+	}
+
+	for _, id := range []int64{11, 12} {
+		var b model.Bobbin
+		db.First(&b, id)
+		if b.Status != "packed" || b.CurrentPosition != "pallet" {
+			t.Fatalf("bobbin %d = status %q position %q, want packed/pallet",
+				id, b.Status, b.CurrentPosition)
+		}
+	}
+}
+
+// 有解析不到的 code 时只告警，不阻断落垛：一个脏编码不该让整垛实物记录丢失。
+func TestProcessBatch_PalletCompleteUnknownCodeWarnsOnly(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-2", Status: "active"}
+	db.Create(&lot)
+	db.Create(&model.Bobbin{ID: 21, Code: "B-K1", LotID: lot.ID, CurrentPosition: "packing"})
+	db.Create(&model.Bobbin{ID: 22, Code: "B-K2", LotID: lot.ID, CurrentPosition: "packing"})
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|pallet.complete|PLT-B2|0", EventType: "pallet.complete",
+		BizKey: "PLT-B2", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"pallet_code": "PLT-B2", "lot_code": "LOT-PLT-2", "grade_code": "AA",
+			"bobbin_count": 3, "layers": 1,
+			"bobbin_codes": []string{"B-K1", "B-K2", "B-GHOST"},
+		}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("未知 code 不应阻断落垛，results = %+v", res)
+	}
+
+	var pallet model.Pallet
+	if err := db.Where("code = ?", "PLT-B2").First(&pallet).Error; err != nil {
+		t.Fatalf("栈板未落库: %v", err)
+	}
+	var links int64
+	db.Model(&model.PalletBobbin{}).Where("pallet_id = ?", pallet.ID).Count(&links)
+	if links != 2 {
+		t.Fatalf("pallet_bobbins 行数 = %d, want 2（只关联解析到的）", links)
+	}
+	var p2 model.PalletBobbin
+	db.Where("pallet_id = ? AND bobbin_id = ?", pallet.ID, 22).First(&p2)
+	if p2.ID == 0 {
+		t.Fatalf("已知 code B-K2 未关联")
+	}
+}
+
+// 同一批锭被第二垛再次上报时，已挂在别的栈板上的锭必须排除，
+// 否则同一锭会出现在两块栈板上，追溯和库存都会错。
+//
+// 边端做了本地置位的正常情况下不会重复上行；这里是中心侧的第二道防线：
+// 断网/重装/旧版本边端都可能送来重复的 code。
+func TestProcessBatch_PalletCompleteSkipsBobbinsAlreadyOnPallet(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-9", Status: "active"}
+	db.Create(&lot)
+	b1 := model.Bobbin{Code: "B-DUP-1", LotID: lot.ID, CurrentPosition: "packing"}
+	b2 := model.Bobbin{Code: "B-DUP-2", LotID: lot.ID, CurrentPosition: "packing"}
+	db.Create(&b1)
+	db.Create(&b2)
+
+	svc := NewEdgeOpService(db)
+	complete := func(opKey, palletCode string) OpOutcome {
+		t.Helper()
+		res := svc.ProcessBatch("edge-1", []OpsInput{{
+			OpKey: opKey, EventType: "pallet.complete",
+			BizKey: palletCode, BizRev: 0,
+			Payload: mustJSON(t, map[string]any{
+				"pallet_code": palletCode, "lot_code": "LOT-PLT-9", "grade_code": "AA",
+				"bobbin_count": 2, "layers": 1,
+				"bobbin_codes": []string{"B-DUP-1", "B-DUP-2"},
+			}),
+		}})
+		if res[0].Status != OpApplied {
+			t.Fatalf("%s results = %+v", palletCode, res)
+		}
+		return res[0]
+	}
+	complete("edge-1|pallet.complete|PLT-DUP-1|0", "PLT-DUP-1")
+	complete("edge-1|pallet.complete|PLT-DUP-2|0", "PLT-DUP-2")
+
+	var first, second model.Pallet
+	db.Where("code = ?", "PLT-DUP-1").First(&first)
+	db.Where("code = ?", "PLT-DUP-2").First(&second)
+	var firstLinks int64
+	db.Model(&model.PalletBobbin{}).Where("pallet_id = ?", first.ID).Count(&firstLinks)
+	if firstLinks != 2 {
+		t.Fatalf("第一垛关联数 = %d, want 2", firstLinks)
+	}
+	var secondLinks int64
+	db.Model(&model.PalletBobbin{}).Where("pallet_id = ?", second.ID).Count(&secondLinks)
+	if secondLinks != 0 {
+		t.Fatalf("第二垛不应重复关联已上垛的锭，实际 %d 行", secondLinks)
+	}
+	// 锭仍归属第一垛：没有被第二垛"抢走"。
+	for _, id := range []int64{b1.ID, b2.ID} {
+		var link model.PalletBobbin
+		if err := db.Where("bobbin_id = ?", id).First(&link).Error; err != nil {
+			t.Fatalf("bobbin %d 失去关联: %v", id, err)
+		}
+		if link.PalletID != first.ID {
+			t.Errorf("bobbin %d 关联到 pallet %d, want %d", id, link.PalletID, first.ID)
+		}
+	}
+}
+
+// processPackingCompleteTx 自身也要过滤已挂垛的锭：
+// 它同时服务 PLC 事件通道与手工通道，未来新增入口不能依赖调用方先过滤。
+func TestProcessPackingComplete_FiltersAlreadyAttachedBobbins(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-10", Status: "active"}
+	db.Create(&lot)
+	free := model.Bobbin{Code: "B-FREE", LotID: lot.ID, Status: "completed", CurrentPosition: "packing"}
+	attached := model.Bobbin{Code: "B-TAKEN", LotID: lot.ID, Status: "completed", CurrentPosition: "packing"}
+	db.Create(&free)
+	db.Create(&attached)
+
+	old := model.Pallet{Code: "PLT-OLD", LotID: lot.ID, Status: "created"}
+	db.Create(&old)
+	db.Create(&model.PalletBobbin{PalletID: old.ID, BobbinID: attached.ID, CreatedAt: time.Now()})
+
+	pallet, err := NewOrderService(db).ProcessPackingComplete(PackingCompleteRequest{
+		PalletCode: "PLT-NEW", LotID: lot.ID, GradeCode: "AA",
+		BobbinCount: 2, Layers: 1, BobbinIDs: []int64{free.ID, attached.ID},
+	})
+	if err != nil {
+		t.Fatalf("落垛失败: %v", err)
+	}
+	var links []model.PalletBobbin
+	db.Where("pallet_id = ?", pallet.ID).Find(&links)
+	if len(links) != 1 || links[0].BobbinID != free.ID {
+		t.Fatalf("pallet_bobbins = %+v, want 只关联 free 锭", links)
+	}
+	// 已挂垛的锭不能被第二垛改写状态。
+	var b model.Bobbin
+	db.First(&b, attached.ID)
+	if b.Status != "completed" || b.CurrentPosition != "packing" {
+		t.Fatalf("已挂垛的锭被改写：status=%q position=%q", b.Status, b.CurrentPosition)
 	}
 }
 

@@ -296,10 +296,16 @@ func processPackingCompleteTx(tx *gorm.DB, req PackingCompleteRequest) (*model.P
 
 	// 建立栈板-丝饼关联，并把丝饼置为"已包装"。
 	// 用 OnConflict DoNothing：同一锭重复上报不该让整垛失败。
-	if len(req.BobbinIDs) > 0 {
+	// 插入前再过滤一次已挂垛的锭：本函数同时服务 PLC 事件与手工两条入口，
+	// 不能依赖每个调用方都先做过排除（同一锭挂两块栈板会污染追溯）。
+	bobbinIDs, err := excludeAttachedBobbins(tx, req.BobbinIDs, req.PalletCode)
+	if err != nil {
+		return nil, err
+	}
+	if len(bobbinIDs) > 0 {
 		now := time.Now()
-		links := make([]model.PalletBobbin, 0, len(req.BobbinIDs))
-		for _, id := range req.BobbinIDs {
+		links := make([]model.PalletBobbin, 0, len(bobbinIDs))
+		for _, id := range bobbinIDs {
 			if id <= 0 {
 				continue
 			}
@@ -315,7 +321,7 @@ func processPackingCompleteTx(tx *gorm.DB, req PackingCompleteRequest) (*model.P
 				return nil, err
 			}
 			if err := tx.Model(&model.Bobbin{}).
-				Where("id IN ?", req.BobbinIDs).
+				Where("id IN ?", bobbinIDs).
 				Updates(map[string]any{
 					"status":           "packed",
 					"current_position": "pallet",
@@ -332,6 +338,40 @@ func processPackingCompleteTx(tx *gorm.DB, req PackingCompleteRequest) (*model.P
 		}
 	}
 	return pallet, nil
+}
+
+// excludeAttachedBobbins 过滤掉已经挂在任意栈板上的丝饼 id。
+//
+// 同一锭只能属于一块栈板：重复关联会让追溯同时命中两块垛、库存也算两遍。
+// 边端应当在新垛落库时就把锭置为已上垛；这里是中心侧的幂等防线，
+// 覆盖断网重装、旧版本边端、手工重复补录等情况。
+func excludeAttachedBobbins(tx *gorm.DB, ids []int64, palletCode string) ([]int64, error) {
+	if len(ids) == 0 {
+		return ids, nil
+	}
+	var attached []int64
+	if err := tx.Model(&model.PalletBobbin{}).
+		Where("bobbin_id IN ?", ids).
+		Pluck("bobbin_id", &attached).Error; err != nil {
+		return nil, err
+	}
+	if len(attached) == 0 {
+		return ids, nil
+	}
+	taken := make(map[int64]struct{}, len(attached))
+	for _, id := range attached {
+		taken[id] = struct{}{}
+	}
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := taken[id]; ok {
+			continue
+		}
+		out = append(out, id)
+	}
+	logger.L.Warnw("packing complete: 排除已挂垛的丝饼，避免同一锭挂到两块栈板",
+		"pallet_code", palletCode, "excluded", len(ids)-len(out))
+	return out, nil
 }
 
 // completeProgress 累加包装单进度并在达到目标时结束它。

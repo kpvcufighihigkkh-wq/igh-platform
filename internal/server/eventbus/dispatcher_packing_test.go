@@ -118,3 +118,80 @@ func TestDispatcher_PackingCompleteResolvesOrderByCode(t *testing.T) {
 		t.Fatalf("重放后 packed_quantity = %d, want 12（不得二次累加）", reloaded.PackedQuantity)
 	}
 }
+
+// TestDispatcher_PackingCompleteResolvesBobbinCodes 验证中心按 lot_id + code 解析丝饼 id。
+//
+// 边端自增 id 与中心不同域，事件里的 bobbin_ids 即便存在也不能直接使用：
+// 直接当中心 id 会把垛挂到别的锭上，且事后无法发现。只有 bobbin_codes
+// 是可信的跨端业务键。
+func TestDispatcher_PackingCompleteResolvesBobbinCodes(t *testing.T) {
+	db := newPackingDispatchDB(t)
+	lot := model.Lot{Code: "LOT-DISP", Status: "active"}
+	if err := db.Create(&lot).Error; err != nil {
+		t.Fatalf("seed lot: %v", err)
+	}
+	b1 := model.Bobbin{ID: 101, Code: "C-1", LotID: lot.ID, CurrentPosition: "packing"}
+	b2 := model.Bobbin{ID: 102, Code: "C-2", LotID: lot.ID, CurrentPosition: "packing"}
+	// 这个锭不会被本垛选中：用来验证旧字段 bobbin_ids 确实被忽略。
+	other := model.Bobbin{ID: 103, Code: "C-OTHER", LotID: lot.ID, CurrentPosition: "packing"}
+	for _, b := range []*model.Bobbin{&b1, &b2, &other} {
+		if err := db.Create(b).Error; err != nil {
+			t.Fatalf("seed bobbin: %v", err)
+		}
+	}
+
+	d := NewDispatcher(db, config.Modules{Packaging: true}, nil, nil)
+	d.Dispatch(types.EdgeEvent{
+		EventType: protocol.EventPackingComplete,
+		Payload: map[string]any{
+			"pallet_code":  "PLT-CODE-1",
+			"lot_code":     "LOT-DISP",
+			"grade":        "AA",
+			"bobbin_count": 2,
+			"layers":       1,
+			"bobbin_codes": []any{"C-1", "C-2"},
+			// 旧事件字段：103 是边端自增 id，恰好与中心无关的锭同号，
+			// 若被采用就会把别的锭挂到这垛上。
+			"bobbin_ids": []any{103, 999},
+		},
+	})
+
+	var pallet model.Pallet
+	if err := db.Where("code = ?", "PLT-CODE-1").First(&pallet).Error; err != nil {
+		t.Fatalf("垛未落库: %v", err)
+	}
+	var links []model.PalletBobbin
+	if err := db.Where("pallet_id = ?", pallet.ID).Order("bobbin_id").Find(&links).Error; err != nil {
+		t.Fatalf("查关联失败: %v", err)
+	}
+	if len(links) != 2 || links[0].BobbinID != 101 || links[1].BobbinID != 102 {
+		t.Fatalf("pallet_bobbins = %+v, want bobbin 101/102（按 code 解析）", links)
+	}
+	var untouched model.Bobbin
+	db.First(&untouched, 103)
+	if untouched.CurrentPosition != "packing" {
+		t.Fatalf("旧字段 bobbin_ids 被采用了：bobbin 103 position = %q", untouched.CurrentPosition)
+	}
+
+	// 只有旧 bobbin_ids、没有 bobbin_codes 的事件：不建立任何关联。
+	d.Dispatch(types.EdgeEvent{
+		EventType: protocol.EventPackingComplete,
+		Payload: map[string]any{
+			"pallet_code":  "PLT-CODE-2",
+			"lot_code":     "LOT-DISP",
+			"grade":        "AA",
+			"bobbin_count": 1,
+			"layers":       1,
+			"bobbin_ids":   []any{101},
+		},
+	})
+	var orphan model.Pallet
+	if err := db.Where("code = ?", "PLT-CODE-2").First(&orphan).Error; err != nil {
+		t.Fatalf("仅带旧 id 的垛未落库: %v", err)
+	}
+	var n int64
+	db.Model(&model.PalletBobbin{}).Where("pallet_id = ?", orphan.ID).Count(&n)
+	if n != 0 {
+		t.Fatalf("仅带旧 bobbin_ids 时不应建关联，实际 %d 行", n)
+	}
+}

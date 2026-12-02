@@ -238,9 +238,12 @@ func (c *PalletizerController) buildEvent(dev config.PLCDevice, values map[strin
 
 	// 丝饼列表来自本地上料记录：包装工位上料时把这些锭置为 current_position='packing'。
 	// 取不到就不带，中心侧只记锭数——不猜，猜错会让追溯查到别的锭。
-	bobbinIDs := c.bobbinsInPacking(lotCode, bobbinCount)
-	if len(bobbinIDs) > 0 {
-		payload["bobbin_ids"] = bobbinIDs
+	//
+	// 只上行业务编码：边端与中心的自增 id 不同域，中心按 id 关联
+	// 只会把垛挂到别的锭上（跨域误关联），且事后无法发现。
+	bobbinCodes := c.bobbinsInPacking(lotCode, bobbinCount)
+	if len(bobbinCodes) > 0 {
+		payload["bobbin_codes"] = bobbinCodes
 	}
 
 	// 归属包装单：只有"该批次恰有一张进行中单"时才认定，其余不猜。
@@ -258,7 +261,7 @@ func (c *PalletizerController) buildEvent(dev config.PLCDevice, values map[strin
 	// 落库失败就不发事件、也不回写 Ack：让 PLC 保持等待并告警，
 	// 与"缺少批号"同一原则——绝不假装成功。
 	if err := c.persistLocal(code, lotCode, grade, bobbinCount, layers,
-		payload, bobbinIDs, b.Number, dailyID, productDate); err != nil {
+		payload, bobbinCodes, b.Number, dailyID, productDate); err != nil {
 		return nil, err
 	}
 
@@ -368,7 +371,7 @@ func (c *PalletizerController) loadLabelTemplate() string {
 // 编码本身就承担幂等键的作用。
 func (c *PalletizerController) persistLocal(
 	code, lotCode, grade string, bobbinCount, layers int,
-	payload map[string]any, bobbinIDs []int64,
+	payload map[string]any, bobbinCodes []string,
 	palletizerNumber, dailyID int, productDate time.Time,
 ) error {
 	var lot model.Lot
@@ -400,6 +403,17 @@ func (c *PalletizerController) persistLocal(
 	return c.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&pallet).Error; err != nil {
 			return fmt.Errorf("落本地栈板失败: %w", err)
+		}
+		if len(bobbinCodes) == 0 {
+			return nil
+		}
+		// payload 里是跨端业务编码，本地关联仍需本端 id：
+		// 按 code 回查，且限定同一批次，避免同码别的批次串进来。
+		var bobbinIDs []int64
+		if err := tx.Model(&model.Bobbin{}).
+			Where("lot_id = ? AND code IN ?", lot.ID, bobbinCodes).
+			Pluck("id", &bobbinIDs).Error; err != nil {
+			return fmt.Errorf("回查丝饼编码失败: %w", err)
 		}
 		if len(bobbinIDs) == 0 {
 			return nil
@@ -471,24 +485,23 @@ func (c *PalletizerController) productDate(dev config.PLCDevice, values map[stri
 	return truncateToDate(fallback)
 }
 
-// bobbinsInPacking 取该批次在包装工位上待装的丝饼。
+// bobbinsInPacking 取该批次在包装工位上待装的丝饼业务编码。
 //
 // 与分拣的 findBobbin 同一思路：靠 current_position 标记，
-// 不依赖任何位置表。数量不足返回已找到的，由中心侧按实际关联。
-func (c *PalletizerController) bobbinsInPacking(lotCode string, limit int) []int64 {
+// 不依赖任何位置表。返回 code 而不是 id：code 是唯一能跨端使用的业务键。
+// 数量不足返回已找到的，由中心侧按实际关联。
+// 空编码的存量锭不参与：空串不是有效业务键，中心按 code 解析会误命中别的空码行。
+func (c *PalletizerController) bobbinsInPacking(lotCode string, limit int) []string {
 	var lot model.Lot
 	if err := c.db.Where("code = ?", lotCode).First(&lot).Error; err != nil {
 		return nil
 	}
-	var bobbins []model.Bobbin
-	c.db.Where("lot_id = ? AND current_position = ?", lot.ID, "packing").
-		Order("id").Limit(limit).Find(&bobbins)
-
-	ids := make([]int64, 0, len(bobbins))
-	for _, b := range bobbins {
-		ids = append(ids, b.ID)
-	}
-	return ids
+	var codes []string
+	c.db.Model(&model.Bobbin{}).
+		Where("lot_id = ? AND current_position = ? AND code <> ?", lot.ID, "packing", "").
+		Order("id").Limit(limit).
+		Pluck("code", &codes)
+	return codes
 }
 
 // openPackingOrderCode 取该批次当前唯一进行中的包装单编码。

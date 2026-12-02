@@ -32,7 +32,7 @@ func newPackingOrderTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { sqlDB.Close() })
 
 	if err := db.AutoMigrate(&model.Lot{}, &model.PackingOrder{}, &model.PickingOrder{},
-		&model.Pallet{}, &outbox.Op{}); err != nil {
+		&model.Pallet{}, &model.Bobbin{}, &outbox.Op{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -397,6 +397,169 @@ func TestCompletePacking_EnqueuesPalletWithOrderCode(t *testing.T) {
 	}
 	if n := countOps(t, db, outbox.EventPalletComplete); n != 1 {
 		t.Fatalf("pallet.complete op 行数 = %d, want 1", n)
+	}
+}
+
+// 落垛必须把本垛丝饼的业务编码一起上行。
+//
+// 中心只认 code：两端的丝饼自增 id 不同域，发 id 只会把垛关联到别的锭上，
+// 而且事后无法发现。只取同一批次、当前在包装工位的锭，数量以本垛锭数为上限，
+// 避免上一盘残留或换批时多挂。
+func TestCompletePacking_PayloadCarriesBobbinCodes(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-2", Status: "active"}
+	db.Create(&lot)
+	other := model.Lot{Code: "LOT-PLT-2B", Status: "active"}
+	db.Create(&other)
+
+	db.Create(&model.Bobbin{Code: "B-A", LotID: lot.ID, CurrentPosition: "packing"})
+	db.Create(&model.Bobbin{Code: "B-B", LotID: lot.ID, CurrentPosition: "packing"})
+	// 不在包装工位的、别的批次的、没有编码的锭都不该被带上。
+	db.Create(&model.Bobbin{Code: "B-WH", LotID: lot.ID, CurrentPosition: "warehouse"})
+	db.Create(&model.Bobbin{Code: "B-OTHER", LotID: other.ID, CurrentPosition: "packing"})
+	db.Create(&model.Bobbin{Code: "", LotID: lot.ID, CurrentPosition: "packing"})
+	r := palletRouter(db, "edge-plt-02")
+
+	w := doJSON(t, r, http.MethodPost, "/pallets/complete", map[string]any{
+		"pallet_code": "PLT-2", "lot_id": lot.ID, "grade_code": "AA",
+		"bobbin_count": 2, "layers": 1,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var op outbox.Op
+	if err := db.Where("event_type = ?", outbox.EventPalletComplete).First(&op).Error; err != nil {
+		t.Fatalf("未写 pallet.complete op: %v", err)
+	}
+	var payload struct {
+		BobbinCodes []string `json:"bobbin_codes"`
+	}
+	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	want := []string{"B-A", "B-B"}
+	if len(payload.BobbinCodes) != len(want) ||
+		payload.BobbinCodes[0] != want[0] || payload.BobbinCodes[1] != want[1] {
+		t.Fatalf("bobbin_codes = %v, want %v", payload.BobbinCodes, want)
+	}
+
+	// 手工 payload 里绝不能出现任何跨端 id 字段：中心只认业务编码。
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(op.Payload), &raw); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	for _, forbidden := range []string{"id", "bobbin_ids"} {
+		if v, ok := raw[forbidden]; ok {
+			t.Errorf("payload 不应包含 %q 字段，实际 = %v", forbidden, v)
+		}
+	}
+}
+
+// 同一批次连续两垛：第一垛选中的锭必须在自己这一垛里置为已上垛，
+// 第二垛即便拿到相同的 code 列表也不能再挂一次——
+// 否则同一锭会同时出现在两块栈板上，追溯和库存都会错。
+func TestCompletePacking_SecondPalletDoesNotReusePackedBobbins(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-5", Status: "active"}
+	db.Create(&lot)
+	b1 := model.Bobbin{Code: "B-S1", LotID: lot.ID, CurrentPosition: "packing"}
+	b2 := model.Bobbin{Code: "B-S2", LotID: lot.ID, CurrentPosition: "packing"}
+	db.Create(&b1)
+	db.Create(&b2)
+	r := palletRouter(db, "edge-plt-05")
+
+	for _, code := range []string{"PLT-5A", "PLT-5B"} {
+		if w := doJSON(t, r, http.MethodPost, "/pallets/complete", map[string]any{
+			"pallet_code": code, "lot_id": lot.ID, "grade_code": "AA",
+			"bobbin_count": 2, "layers": 1,
+		}); w.Code != http.StatusCreated {
+			t.Fatalf("%s status = %d, body = %s", code, w.Code, w.Body.String())
+		}
+	}
+
+	var ops []outbox.Op
+	db.Where("event_type = ?", outbox.EventPalletComplete).Order("id").Find(&ops)
+	if len(ops) != 2 {
+		t.Fatalf("pallet.complete op 数 = %d, want 2", len(ops))
+	}
+	var first, second struct {
+		BobbinCodes []string `json:"bobbin_codes"`
+	}
+	json.Unmarshal([]byte(ops[0].Payload), &first)
+	json.Unmarshal([]byte(ops[1].Payload), &second)
+	if len(first.BobbinCodes) != 2 {
+		t.Fatalf("第一垛 bobbin_codes = %v, want 2 个", first.BobbinCodes)
+	}
+	if len(second.BobbinCodes) != 0 {
+		t.Fatalf("第二垛不应再挂已上垛的锭，bobbin_codes = %v", second.BobbinCodes)
+	}
+
+	// 两个锭只被第一垛占用：状态已上垛，rev 只递增一次（说明第二垛没再改）。
+	for _, id := range []int64{b1.ID, b2.ID} {
+		var b model.Bobbin
+		db.First(&b, id)
+		if b.Status != "packed" || b.CurrentPosition != "pallet" {
+			t.Errorf("bobbin %d = status %q position %q, want packed/pallet",
+				id, b.Status, b.CurrentPosition)
+		}
+		if b.Rev != 1 {
+			t.Errorf("bobbin %d rev = %d, want 1（第二垛不得再改）", id, b.Rev)
+		}
+	}
+}
+
+// 上限是本次上报的锭数：上料扫多了也不能把整批都挂到这一垛上。
+func TestCompletePacking_BobbinCodesLimitedByCount(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-3", Status: "active"}
+	db.Create(&lot)
+	for _, code := range []string{"B-1", "B-2", "B-3"} {
+		db.Create(&model.Bobbin{Code: code, LotID: lot.ID, CurrentPosition: "packing"})
+	}
+	r := palletRouter(db, "edge-plt-03")
+
+	if w := doJSON(t, r, http.MethodPost, "/pallets/complete", map[string]any{
+		"pallet_code": "PLT-3", "lot_id": lot.ID, "grade_code": "AA",
+		"bobbin_count": 2, "layers": 1,
+	}); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var op outbox.Op
+	db.Where("event_type = ?", outbox.EventPalletComplete).First(&op)
+	var payload struct {
+		BobbinCodes []string `json:"bobbin_codes"`
+	}
+	json.Unmarshal([]byte(op.Payload), &payload)
+	if len(payload.BobbinCodes) != 2 || payload.BobbinCodes[0] != "B-1" || payload.BobbinCodes[1] != "B-2" {
+		t.Fatalf("bobbin_codes = %v, want [B-1 B-2]", payload.BobbinCodes)
+	}
+}
+
+// 没有上料明细时不带 bobbin_codes：中心旧语义是"只记锭数、不建关联"，
+// 发空数组会把"确实没有明细"和"带了个空明细"混成两种状态。
+func TestCompletePacking_NoPackingBobbinsOmitsCodes(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-4", Status: "active"}
+	db.Create(&lot)
+	r := palletRouter(db, "edge-plt-04")
+
+	if w := doJSON(t, r, http.MethodPost, "/pallets/complete", map[string]any{
+		"pallet_code": "PLT-4", "lot_id": lot.ID, "grade_code": "AA",
+		"bobbin_count": 6, "layers": 2,
+	}); w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var op outbox.Op
+	db.Where("event_type = ?", outbox.EventPalletComplete).First(&op)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	if _, ok := payload["bobbin_codes"]; ok {
+		t.Fatalf("无上料丝饼时不应带 bobbin_codes: %s", op.Payload)
 	}
 }
 

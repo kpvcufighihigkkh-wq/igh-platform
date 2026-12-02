@@ -63,10 +63,10 @@ jobs:
           go mod verify
 
       # go vet 会报告真实缺陷（如 fmt 格式与参数类型不匹配）。
-      # 注意：当前仓库有两处 IPv6 地址拼接告警，位于
-      # internal/edge/printer/client.go、macsa.go，属于存量问题，
-      # 修复方式见 docs/monitoring.md / 提交说明。在修复前本步骤会失败，
-      # 这是刻意的——用 CI 把存量问题显式暴露出来，而不是关掉检查。
+      # 历史上这里有两处 IPv6 地址拼接告警（internal/edge/printer/client.go、
+      # macsa.go 用 Sprintf 拼 host:port），现已改用 net.JoinHostPort 修复，
+      # 当前 `go vet ./...` 是干净的。本步骤不做任何豁免：一旦变红就是
+      # 新引入的真实问题，按缺陷修，不要在这里放宽检查。
       - name: go vet
         run: go vet ./...
 

@@ -729,6 +729,9 @@ func (s *EdgeOpService) applyPalletComplete(tx *gorm.DB, in OpsInput) applyOutco
 		Palletizer  int64   `json:"palletizer_id"`
 		ProductDate string  `json:"product_date"`
 		DailyID     int     `json:"daily_id"`
+		// BobbinCodes 是本垛丝饼的业务编码。跨端只认 code：
+		// 两边自增 id 不同域，收 id 会把垛关联到别的锭上。
+		BobbinCodes []string `json:"bobbin_codes"`
 	}
 	if err := json.Unmarshal(in.Payload, &p); err != nil {
 		return deadOutcome("invalid payload: " + err.Error())
@@ -755,6 +758,44 @@ func (s *EdgeOpService) applyPalletComplete(tx *gorm.DB, in OpsInput) applyOutco
 		BobbinCount: p.BobbinCount,
 		Layers:      p.Layers,
 		TotalWeight: p.TotalWeight,
+	}
+
+	// 把边端上行的业务编码解析成本地丝饼 id，交给共用的落垛函数
+	// 写 pallet_bobbins 并更新丝饼状态（不在这里重复实现一遍）。
+	// 解析不到的 code 只告警：一个脏编码不该让整垛实物记录丢失。
+	codes := make([]string, 0, len(p.BobbinCodes))
+	seen := make(map[string]struct{}, len(p.BobbinCodes))
+	for _, c := range p.BobbinCodes {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if _, ok := seen[c]; ok {
+			continue
+		}
+		seen[c] = struct{}{}
+		codes = append(codes, c)
+	}
+	if len(codes) > 0 {
+		var ids []int64
+		if err := tx.Model(&model.Bobbin{}).
+			Where("lot_id = ? AND code IN ?", lot.ID, codes).
+			Pluck("id", &ids).Error; err != nil {
+			return retryableOutcome(err.Error())
+		}
+		if len(ids) < len(codes) {
+			logger.L.Warnw("pallet complete: 部分丝饼编码在中心不存在，只关联解析到的",
+				"pallet_code", palletCode, "lot_code", lotCode,
+				"incoming", len(codes), "resolved", len(ids))
+		}
+		// 已经挂在某块栈板上的锭不能再关联一次：同一锭出现在两块栈板上
+		// 会让追溯与库存同时出错。边端正常情况下会先本地置位，
+		// 这里是中心侧的防线（断网重装/旧版本边端都可能送来重复 code）。
+		unlinked, err := excludeAttachedBobbins(tx, ids, palletCode)
+		if err != nil {
+			return retryableOutcome(err.Error())
+		}
+		req.BobbinIDs = unlinked
 	}
 	if p.Palletizer > 0 {
 		req.PalletizerID = &p.Palletizer

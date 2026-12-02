@@ -392,7 +392,9 @@ func (d *Dispatcher) handleVision(event types.EdgeEvent) {
 //	bobbin_count      锭数
 //	layers            层数
 //	total_weight      总重量（kg，可选）
-//	bobbin_ids        实际上了这垛的丝饼 id 列表（可选，但缺了就没有追溯链）
+//	bobbin_codes      实际上了这垛的丝饼业务编码（可选，但缺了就没有追溯链）
+//	                  中心按 lot_id + code 解析成本地 id；旧字段 bobbin_ids 是
+//	                  边端自增 id，跨域，不能直接使用，只告警忽略
 //	packing_order_code 归属包装单的业务编码（可选；按编码解析中心 id）
 //	palletizer_id     打包机号（可选，用于补齐栈板主数据）
 //	product_date      生产日期（可选，编码日期段应取它）
@@ -426,7 +428,39 @@ func (d *Dispatcher) handlePackingComplete(event types.EdgeEvent) {
 		GradeCode:   firstString(p, "grade", "grade_code"),
 		BobbinCount: intFromPayload(p, "bobbin_count"),
 		Layers:      intFromPayload(p, "layers"),
-		BobbinIDs:   parseIntSlice(p["bobbin_ids"]),
+	}
+
+	// 丝饼明细只认业务编码：按 lot_id + code 解析成本端 id。
+	//
+	// 旧事件的 bobbin_ids 是边端自增 id，与中心不同域。曾经的实现直接把它
+	// 当成中心 id 使用，垛会挂到毫无关系的锭上；这种错误不会报错，
+	// 只能等追溯时才发现。这里只告警忽略，不做任何回退。
+	if _, legacy := p["bobbin_ids"]; legacy {
+		logger.L.Warnw("packing complete: 忽略跨域的 bobbin_ids，只按 bobbin_codes 关联",
+			"pallet_code", palletCode)
+	}
+	codes := dedupeStrings(parseStringSlice(p["bobbin_codes"]))
+	if len(codes) > 0 {
+		if lotID == 0 {
+			// 没有批次就无法按 lot_id 限定编码：此时解析出的 id 不可信，
+			// 宁可少关联也不跨批错误关联。
+			logger.L.Warnw("packing complete: 批次未解析，跳过丝饼编码关联",
+				"pallet_code", palletCode, "codes", len(codes))
+		} else {
+			var ids []int64
+			if err := d.db.Model(&model.Bobbin{}).
+				Where("lot_id = ? AND code IN ?", lotID, codes).
+				Pluck("id", &ids).Error; err != nil {
+				logger.L.Errorw("packing complete: 解析丝饼编码失败，本垛只记锭数",
+					"pallet_code", palletCode, "error", err)
+			} else {
+				req.BobbinIDs = ids
+				if len(ids) < len(codes) {
+					logger.L.Warnw("packing complete: 部分丝饼编码在中心不存在，只关联解析到的",
+						"pallet_code", palletCode, "incoming", len(codes), "resolved", len(ids))
+				}
+			}
+		}
 	}
 	if w, ok := p["total_weight"].(float64); ok {
 		req.TotalWeight = w
@@ -560,4 +594,51 @@ func parseIntSlice(v any) []int64 {
 		}
 	}
 	return result
+}
+
+// parseStringSlice 解析事件 payload 里的字符串数组。
+//
+// 既接受 []any（JSON 解码后的形态），也接受 []string（进程内构造的事件），
+// 空串与纯空白项直接丢弃：它们不是有效业务键。
+func parseStringSlice(v any) []string {
+	switch arr := v.(type) {
+	case []string:
+		out := make([]string, 0, len(arr))
+		for _, s := range arr {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if s, ok := item.(string); ok {
+				if s = strings.TrimSpace(s); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// dedupeStrings 去重并保持首次出现的顺序：
+// 重复编码只会生成重复的 WHERE 条件，不会带来额外语义。
+func dedupeStrings(in []string) []string {
+	if len(in) < 2 {
+		return in
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := in[:0]
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }

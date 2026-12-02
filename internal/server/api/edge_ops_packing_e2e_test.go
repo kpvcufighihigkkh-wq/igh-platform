@@ -329,12 +329,21 @@ func TestPalletComplete_EndToEnd(t *testing.T) {
 	// ---------- 中心 ----------
 	center := openE2EDB(t, "plt_center")
 	if err := center.AutoMigrate(&model.Lot{}, &model.PackingOrder{},
-		&model.Pallet{}, &model.EdgeOp{}); err != nil {
+		&model.Pallet{}, &model.Bobbin{}, &model.PalletBobbin{}, &model.EdgeOp{}); err != nil {
 		t.Fatalf("center migrate: %v", err)
 	}
 	centerLot := model.Lot{Code: "LOT-PLT-E2E", Status: "active"}
 	if err := center.Create(&centerLot).Error; err != nil {
 		t.Fatalf("seed center lot: %v", err)
+	}
+	// 中心侧先有与边端同码的丝饼：落垛只按 code 解析，不认跨端 id。
+	var centerBobbinIDs []int64
+	for _, code := range []string{"B-E2E-1", "B-E2E-2"} {
+		b := model.Bobbin{Code: code, LotID: centerLot.ID, CurrentPosition: "packing"}
+		if err := center.Create(&b).Error; err != nil {
+			t.Fatalf("seed center bobbin: %v", err)
+		}
+		centerBobbinIDs = append(centerBobbinIDs, b.ID)
 	}
 
 	cr := gin.New()
@@ -349,14 +358,23 @@ func TestPalletComplete_EndToEnd(t *testing.T) {
 	defer centerSrv.Close()
 
 	// ---------- 边端 ----------
+	// 落垛时会回查包装工位的丝饼明细，边端库必须有 bobbins 表。
 	edge := openE2EDB(t, "plt_edge")
 	if err := edge.AutoMigrate(&model.Lot{}, &model.PackingOrder{},
-		&model.Pallet{}, &outbox.Op{}); err != nil {
+		&model.Pallet{}, &model.Bobbin{}, &outbox.Op{}); err != nil {
 		t.Fatalf("edge migrate: %v", err)
 	}
 	edgeLot := model.Lot{Code: "LOT-PLT-E2E", Status: "active"}
 	if err := edge.Create(&edgeLot).Error; err != nil {
 		t.Fatalf("seed edge lot: %v", err)
+	}
+	// 边端包装工位上有两锭待装：落垛时回查出 code 一起上行。
+	for _, code := range []string{"B-E2E-1", "B-E2E-2"} {
+		if err := edge.Create(&model.Bobbin{
+			Code: code, LotID: edgeLot.ID, CurrentPosition: "packing",
+		}).Error; err != nil {
+			t.Fatalf("seed edge bobbin: %v", err)
+		}
 	}
 
 	cfg := &config.EdgeConfig{Edge: config.EdgeSection{
@@ -417,6 +435,19 @@ func TestPalletComplete_EndToEnd(t *testing.T) {
 	if err := edge.Where("event_type = ?", outbox.EventPalletComplete).First(&op).Error; err != nil {
 		t.Fatalf("未写 pallet.complete op: %v", err)
 	}
+	// 上行 payload 只带业务编码：手工补录同样不能带跨端 id。
+	var edgePayload map[string]any
+	if err := json.Unmarshal([]byte(op.Payload), &edgePayload); err != nil {
+		t.Fatalf("op payload 解析失败: %v", err)
+	}
+	for _, forbidden := range []string{"id", "bobbin_ids"} {
+		if v, ok := edgePayload[forbidden]; ok {
+			t.Errorf("payload 不应包含 %q 字段，实际 = %v", forbidden, v)
+		}
+	}
+	if codes, _ := edgePayload["bobbin_codes"].([]any); len(codes) != 2 {
+		t.Fatalf("payload bobbin_codes = %v, want 2 个", edgePayload["bobbin_codes"])
+	}
 
 	// 3) Flush：中心垛挂到中心订单 id 上，进度累加。
 	flush("pallet")
@@ -430,6 +461,20 @@ func TestPalletComplete_EndToEnd(t *testing.T) {
 	center.First(&centerOrder, centerOrder.ID)
 	if centerOrder.PackedQuantity != 12 {
 		t.Fatalf("中心 packed_quantity = %d, want 12", centerOrder.PackedQuantity)
+	}
+
+	// 3.1) code 解析到中心的真实丝饼 id，并写入 pallet_bobbins。
+	var centerLinks []model.PalletBobbin
+	if err := center.Where("pallet_id = ?", centerPallet.ID).Order("bobbin_id").Find(&centerLinks).Error; err != nil {
+		t.Fatalf("查中心 pallet_bobbins 失败: %v", err)
+	}
+	if len(centerLinks) != 2 {
+		t.Fatalf("中心 pallet_bobbins 行数 = %d, want 2", len(centerLinks))
+	}
+	for i, id := range centerBobbinIDs {
+		if centerLinks[i].BobbinID != id {
+			t.Errorf("pallet_bobbins[%d].bobbin_id = %d, want %d", i, centerLinks[i].BobbinID, id)
+		}
 	}
 
 	// 4) ack 丢失重传同一条 op：中心回放 applied，不重复累加。
