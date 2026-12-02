@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -24,7 +25,7 @@ func newPackingTestDB(t *testing.T) *gorm.DB {
 
 	if err := db.AutoMigrate(
 		&model.Pallet{}, &model.PalletBobbin{},
-		&model.PackingOrder{}, &model.Bobbin{},
+		&model.PackingOrder{}, &model.Bobbin{}, &model.PickingOrder{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -212,5 +213,209 @@ func TestProcessPackingComplete_ZeroWeightStaysNull(t *testing.T) {
 	}
 	if pallet.TotalWeight != nil {
 		t.Errorf("TotalWeight = %v, want nil", *pallet.TotalWeight)
+	}
+}
+
+// --- V5-G1：订单状态流转必须报告冲突 ---
+
+// seedPickingOrder 造一条指定状态的拣配单。
+func seedPickingOrder(t *testing.T, db *gorm.DB, status string) model.PickingOrder {
+	t.Helper()
+	o := model.PickingOrder{LotID: 1, WarehouseID: 1, GradeCode: "AA", Quantity: 24, Status: status}
+	if err := db.Create(&o).Error; err != nil {
+		t.Fatalf("seed picking order: %v", err)
+	}
+	return o
+}
+
+// TestStartPickingOrder_PendingToInProgress 验证合法转移仍然成功。
+func TestStartPickingOrder_PendingToInProgress(t *testing.T) {
+	db := newPackingTestDB(t)
+	o := seedPickingOrder(t, db, "pending")
+	svc := NewOrderService(db)
+
+	if err := svc.StartPickingOrder(o.ID); err != nil {
+		t.Fatalf("pending→in_progress 失败: %v", err)
+	}
+	var got model.PickingOrder
+	db.First(&got, o.ID)
+	if got.Status != "in_progress" {
+		t.Errorf("status = %q, want in_progress", got.Status)
+	}
+	if got.StartedAt == nil {
+		t.Error("started_at 未写入")
+	}
+}
+
+// TestCompletePickingOrder_InProgressToCompleted 验证完成转移仍然成功。
+func TestCompletePickingOrder_InProgressToCompleted(t *testing.T) {
+	db := newPackingTestDB(t)
+	o := seedPickingOrder(t, db, "in_progress")
+	svc := NewOrderService(db)
+
+	if err := svc.CompletePickingOrder(o.ID); err != nil {
+		t.Fatalf("in_progress→completed 失败: %v", err)
+	}
+	var got model.PickingOrder
+	db.First(&got, o.ID)
+	if got.Status != "completed" {
+		t.Errorf("status = %q, want completed", got.Status)
+	}
+	if got.CompletedAt == nil {
+		t.Error("completed_at 未写入")
+	}
+}
+
+// TestStartPickingOrder_RepeatRejected 验证重复开始被识别为状态冲突。
+//
+// RowsAffected==0 说明没有行被更新，绝不能当成成功返回 200：
+// 操作工重复点击时会误以为状态已经流转。
+func TestStartPickingOrder_RepeatRejected(t *testing.T) {
+	db := newPackingTestDB(t)
+	o := seedPickingOrder(t, db, "pending")
+	svc := NewOrderService(db)
+
+	if err := svc.StartPickingOrder(o.ID); err != nil {
+		t.Fatalf("首次开始: %v", err)
+	}
+	if err := svc.StartPickingOrder(o.ID); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("重复开始 error = %v, want ErrOrderStateConflict", err)
+	}
+}
+
+// TestCompletePickingOrder_RepeatRejected 验证重复完成被识别为状态冲突。
+func TestCompletePickingOrder_RepeatRejected(t *testing.T) {
+	db := newPackingTestDB(t)
+	o := seedPickingOrder(t, db, "in_progress")
+	svc := NewOrderService(db)
+
+	if err := svc.CompletePickingOrder(o.ID); err != nil {
+		t.Fatalf("首次完成: %v", err)
+	}
+	if err := svc.CompletePickingOrder(o.ID); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("重复完成 error = %v, want ErrOrderStateConflict", err)
+	}
+}
+
+// TestStartPickingOrder_UnknownID 验证未知 id 同样返回状态冲突。
+func TestStartPickingOrder_UnknownID(t *testing.T) {
+	db := newPackingTestDB(t)
+	svc := NewOrderService(db)
+
+	if err := svc.StartPickingOrder(404404); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("未知 id error = %v, want ErrOrderStateConflict", err)
+	}
+	if err := svc.CompletePickingOrder(404404); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("未知 id 完成 error = %v, want ErrOrderStateConflict", err)
+	}
+}
+
+// TestStartPackingOrder_RepeatRejected 验证包装单重复开始返回冲突，合法转移仍成功。
+func TestStartPackingOrder_RepeatRejected(t *testing.T) {
+	db := newPackingTestDB(t)
+	o := model.PackingOrder{PalletizerID: 13, LotID: 1, GradeCode: "AA", TargetQuantity: 48, Status: "pending"}
+	if err := db.Create(&o).Error; err != nil {
+		t.Fatalf("seed packing order: %v", err)
+	}
+	svc := NewOrderService(db)
+
+	if err := svc.StartPackingOrder(o.ID); err != nil {
+		t.Fatalf("pending→in_progress 失败: %v", err)
+	}
+	if err := svc.StartPackingOrder(o.ID); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("重复开始 error = %v, want ErrOrderStateConflict", err)
+	}
+	if err := svc.StartPackingOrder(404404); !errors.Is(err, ErrOrderStateConflict) {
+		t.Fatalf("未知 id error = %v, want ErrOrderStateConflict", err)
+	}
+}
+
+// --- V5-G2：未知包装单不能吞掉整垛 ---
+
+// TestProcessPackingComplete_UnknownPackingOrderKeepsPallet 验证坏包裹单 id 不阻断落垛。
+//
+// 包装单只是可选归属；id 不存在时若整体回滚，刚堆出的栈板与丝饼关联会永久丢失，
+// 而边端事件已确认无法重放。此时应落垛、把归属置空并记 warning。
+func TestProcessPackingComplete_UnknownPackingOrderKeepsPallet(t *testing.T) {
+	db := newPackingTestDB(t)
+
+	bobbins := make([]model.Bobbin, 2)
+	for i := range bobbins {
+		bobbins[i] = model.Bobbin{LotID: 1, PlaceInWinder: i + 1, Status: "completed", CurrentPosition: "warehouse"}
+		if err := db.Create(&bobbins[i]).Error; err != nil {
+			t.Fatalf("seed bobbin: %v", err)
+		}
+	}
+	ids := []int64{bobbins[0].ID, bobbins[1].ID}
+	bogus := int64(999999)
+
+	svc := NewOrderService(db)
+	pallet, err := svc.ProcessPackingComplete(PackingCompleteRequest{
+		PalletCode: "P-UNKNOWN-ORDER", LotID: 1, GradeCode: "AA",
+		BobbinCount: 2, Layers: 1, BobbinIDs: ids, PackingOrderID: &bogus,
+	})
+	if err != nil {
+		t.Fatalf("未知包装单仍应落垛: %v", err)
+	}
+
+	var got model.Pallet
+	if err := db.First(&got, pallet.ID).Error; err != nil {
+		t.Fatalf("栈板未落库: %v", err)
+	}
+	if got.PackingOrderID != nil {
+		t.Errorf("packing_order_id = %v, want nil（坏 id 应置空）", *got.PackingOrderID)
+	}
+
+	var links int64
+	db.Model(&model.PalletBobbin{}).Where("pallet_id = ?", pallet.ID).Count(&links)
+	if links != 2 {
+		t.Errorf("pallet_bobbins = %d, want 2", links)
+	}
+
+	var updated []model.Bobbin
+	db.Where("id IN ?", ids).Find(&updated)
+	for _, b := range updated {
+		if b.Status != "packed" || b.CurrentPosition != "pallet" {
+			t.Errorf("丝饼 %d = (%q,%q), want (packed,pallet)", b.ID, b.Status, b.CurrentPosition)
+		}
+	}
+
+	// 不能顺带造出一张幽灵包装单
+	var orders int64
+	db.Model(&model.PackingOrder{}).Count(&orders)
+	if orders != 0 {
+		t.Errorf("包装单数 = %d, want 0", orders)
+	}
+}
+
+// TestProcessPackingComplete_ProgressAddsOnce 验证正常 id 只累加一次，
+// 且同一栈板重复提交不会重复累加。
+func TestProcessPackingComplete_ProgressAddsOnce(t *testing.T) {
+	db := newPackingTestDB(t)
+
+	order := model.PackingOrder{
+		PalletizerID: 13, LotID: 1, GradeCode: "AA",
+		TargetQuantity: 100, Status: "in_progress",
+	}
+	if err := db.Create(&order).Error; err != nil {
+		t.Fatalf("seed order: %v", err)
+	}
+
+	svc := NewOrderService(db)
+	req := PackingCompleteRequest{
+		PalletCode: "P-ONCE", LotID: 1, GradeCode: "AA",
+		BobbinCount: 24, Layers: 6, PackingOrderID: &order.ID,
+	}
+	if _, err := svc.ProcessPackingComplete(req); err != nil {
+		t.Fatalf("首次: %v", err)
+	}
+	if _, err := svc.ProcessPackingComplete(req); err != nil {
+		t.Fatalf("重复提交: %v", err)
+	}
+
+	var got model.PackingOrder
+	db.First(&got, order.ID)
+	if got.PackedQuantity != 24 {
+		t.Errorf("packed_quantity = %d, want 24（重复提交不得重复累加）", got.PackedQuantity)
 	}
 }

@@ -3,6 +3,7 @@ package service
 import (
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,12 +34,12 @@ func pgTestDB(t *testing.T) *gorm.DB {
 		&model.Lot{}, &model.Bobbin{}, &model.WeighingRule{},
 		&model.ProductionLine{}, &model.Doffing{}, &model.Trolley{},
 		&model.Pallet{}, &model.Warehouse{}, &model.WarehouseSlot{},
-		&model.EdgeOp{},
+		&model.PackingOrder{}, &model.EdgeOp{},
 	); err != nil {
 		t.Fatalf("迁移失败: %v", err)
 	}
 	// 每个用例自己建数据，先清空避免相互干扰。
-	for _, tbl := range []string{"edge_ops", "trolleys", "bobbins", "doffings", "warehouse_slots", "warehouses", "pallets", "production_lines", "lots"} {
+	for _, tbl := range []string{"edge_ops", "packing_orders", "trolleys", "bobbins", "doffings", "warehouse_slots", "warehouses", "pallets", "production_lines", "lots"} {
 		db.Exec("DELETE FROM " + tbl)
 	}
 	t.Cleanup(func() {
@@ -106,5 +107,80 @@ func TestPG_TrolleyLoad_NoRFIDAndRFIDConflict(t *testing.T) {
 	db.Model(&model.Trolley{}).Where("number = ?", 203).Count(&cnt)
 	if cnt != 0 {
 		t.Fatalf("冲突时不得建车，实际建了 %d 辆", cnt)
+	}
+}
+
+// 包装单存量的 code 为 NULL：PostgreSQL 的唯一索引必须允许多行 NULL，
+// 否则已有订单在加列/建索引后就再也插不进去（第二张旧单直接 23505）。
+func TestPG_PackingOrderCodeNullableUnique(t *testing.T) {
+	db := pgTestDB(t)
+
+	for i := 0; i < 3; i++ {
+		legacy := model.PackingOrder{LotID: 1, GradeCode: "A", TargetQuantity: 10, Status: "completed"}
+		if err := db.Create(&legacy).Error; err != nil {
+			t.Fatalf("第 %d 张存量单插入失败（唯一索引不应约束 NULL）: %v", i+1, err)
+		}
+	}
+
+	code := "PK-center-261130-0300"
+	if err := db.Create(&model.PackingOrder{Code: &code, LotID: 1, TargetQuantity: 10}).Error; err != nil {
+		t.Fatalf("首张带编码订单插入失败: %v", err)
+	}
+	dup := code
+	if err := db.Create(&model.PackingOrder{Code: &dup, LotID: 1, TargetQuantity: 10}).Error; err == nil {
+		t.Fatal("相同编码的第二行应被唯一索引拒绝")
+	}
+}
+
+// 生产库的 packing_orders 没有 code 列：迁移必须能对已有行就地加列建索引，
+// 而不是要求先清表。存量行保持 NULL，新增 NULL 行仍可写。
+func TestPG_PackingOrderCodeMigrateLegacyTable(t *testing.T) {
+	db := pgTestDB(t)
+	db.Exec(`DROP TABLE IF EXISTS packing_orders`)
+	if err := db.Exec(`CREATE TABLE packing_orders (
+		id BIGSERIAL PRIMARY KEY,
+		lot_id BIGINT, grade_code VARCHAR(8), target_quantity INTEGER,
+		packed_quantity INTEGER DEFAULT 0, status VARCHAR(16), created_at TIMESTAMPTZ)`).Error; err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := db.Exec(`INSERT INTO packing_orders (lot_id, grade_code, target_quantity, status)
+			VALUES (1, 'A', 10, 'completed')`).Error; err != nil {
+			t.Fatalf("seed legacy row: %v", err)
+		}
+	}
+
+	if err := db.AutoMigrate(&model.PackingOrder{}); err != nil {
+		t.Fatalf("迁移存量表失败（唯一索引不应约束 NULL）: %v", err)
+	}
+	var nulls int64
+	db.Model(&model.PackingOrder{}).Where("code IS NULL").Count(&nulls)
+	if nulls != 3 {
+		t.Fatalf("迁移后存量 NULL 行 = %d, want 3", nulls)
+	}
+	if err := db.Create(&model.PackingOrder{LotID: 1, TargetQuantity: 10}).Error; err != nil {
+		t.Fatalf("迁移后新增 NULL 行失败: %v", err)
+	}
+}
+
+// 补码查询用到 LIKE ... ESCAPE '\'，该语法在 PostgreSQL 与 SQLite 上的
+// 转义规则不同。必须在真实 PG 上跑一次，确认能生成且不重号。
+func TestPG_CreatePackingOrderGeneratesCode(t *testing.T) {
+	db := pgTestDB(t)
+	svc := NewOrderService(db)
+
+	var codes []string
+	for i := 0; i < 2; i++ {
+		order := model.PackingOrder{LotID: 1, GradeCode: "AA", TargetQuantity: 10, Status: "pending"}
+		if err := svc.CreatePackingOrder(&order); err != nil {
+			t.Fatalf("第 %d 次补码失败: %v", i+1, err)
+		}
+		if order.Code == nil || !strings.HasPrefix(*order.Code, "PK-center-") {
+			t.Fatalf("第 %d 次 code = %v", i+1, order.Code)
+		}
+		codes = append(codes, *order.Code)
+	}
+	if codes[0] == codes[1] {
+		t.Fatalf("连续补码重复: %q", codes[0])
 	}
 }

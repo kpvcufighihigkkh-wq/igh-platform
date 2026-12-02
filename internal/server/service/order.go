@@ -3,9 +3,12 @@ package service
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/igh-platform/igh-platform/internal/server/model"
+	"github.com/igh-platform/igh-platform/internal/shared/logger"
+	"github.com/igh-platform/igh-platform/internal/shared/packingcode"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -41,14 +44,34 @@ func (s *OrderService) CreatePickingOrder(order *model.PickingOrder) error {
 
 func (s *OrderService) StartPickingOrder(id int64) error {
 	now := time.Now()
-	return s.db.Model(&model.PickingOrder{}).Where("id = ? AND status = ?", id, "pending").
-		Updates(map[string]any{"status": "in_progress", "started_at": now}).Error
+	res := s.db.Model(&model.PickingOrder{}).Where("id = ? AND status = ?", id, "pending").
+		Updates(map[string]any{"status": "in_progress", "started_at": now})
+	return checkOrderTransition(res)
 }
 
 func (s *OrderService) CompletePickingOrder(id int64) error {
 	now := time.Now()
-	return s.db.Model(&model.PickingOrder{}).Where("id = ? AND status = ?", id, "in_progress").
-		Updates(map[string]any{"status": "completed", "completed_at": now}).Error
+	res := s.db.Model(&model.PickingOrder{}).Where("id = ? AND status = ?", id, "in_progress").
+		Updates(map[string]any{"status": "completed", "completed_at": now})
+	return checkOrderTransition(res)
+}
+
+// ErrOrderStateConflict 表示目标订单不存在，或当前状态不允许本次转移。
+//
+// RowsAffected==0 意味着 Update 没有命中任何行；旧实现只看 Updates().Error，
+// 会把这种情况当成成功返回 200。重复点击或页面数据陈旧时，
+// 操作工看到"成功"却没有任何写入，状态实际没有流转。
+var ErrOrderStateConflict = errors.New("order state conflict")
+
+// checkOrderTransition 把 GORM 的更新结果翻译成业务错误。
+func checkOrderTransition(res *gorm.DB) error {
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrOrderStateConflict
+	}
+	return nil
 }
 
 // --- Packing Orders ---
@@ -68,14 +91,52 @@ func (s *OrderService) ListPackingOrders(lotID int64, status string, page, pageS
 	return orders, total, err
 }
 
+// ErrPackingCodeExists 表示包装单业务编码已被占用（HTTP 层映射为 409）。
+var ErrPackingCodeExists = errors.New("包装单编码已存在")
+
+// CreatePackingOrder 建单并补齐业务编码。
+//
+// 中心补码与边端同一套生成器，只是来源段固定为 center：
+// 两端编码格式不一致时，同一个业务单在两端会被当成两张。
+// 调用方未给编码时生成；给了就校验占用，重复直接报冲突而不是静默改写。
 func (s *OrderService) CreatePackingOrder(order *model.PackingOrder) error {
-	return s.db.Create(order).Error
+	return s.db.Transaction(func(tx *gorm.DB) error {
+		code := ""
+		if order.Code != nil {
+			code = strings.TrimSpace(*order.Code)
+		}
+		if code == "" {
+			gen, err := packingcode.Next(tx, packingcode.CenterSource, time.Now())
+			if err != nil {
+				return err
+			}
+			code = gen
+		} else {
+			var n int64
+			if err := tx.Model(&model.PackingOrder{}).Where("code = ?", code).Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				return ErrPackingCodeExists
+			}
+		}
+		order.Code = &code
+		if err := tx.Create(order).Error; err != nil {
+			// 并发下的最终裁决仍是唯一索引。
+			if isDuplicateKey(err) {
+				return ErrPackingCodeExists
+			}
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *OrderService) StartPackingOrder(id int64) error {
 	now := time.Now()
-	return s.db.Model(&model.PackingOrder{}).Where("id = ? AND status = ?", id, "pending").
-		Updates(map[string]any{"status": "in_progress", "started_at": now}).Error
+	res := s.db.Model(&model.PackingOrder{}).Where("id = ? AND status = ?", id, "pending").
+		Updates(map[string]any{"status": "in_progress", "started_at": now})
+	return checkOrderTransition(res)
 }
 
 // --- Pallets ---
@@ -130,82 +191,113 @@ type PackingCompleteRequest struct {
 //  2. 没有幂等：重传撞 code 唯一索引，整条事务回滚，事件被当成失败处理
 //  3. 不写 pallet_bobbins：只留一个数字，事后无法追溯是哪几锭
 func (s *OrderService) ProcessPackingComplete(req PackingCompleteRequest) (*model.Pallet, error) {
+	var pallet *model.Pallet
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		pallet, err = processPackingCompleteTx(tx, req)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("process packing: %w", err)
+	}
+	return pallet, nil
+}
+
+// processPackingCompleteTx 在调用方事务内落一垛。
+//
+// 与 PLC 事件通道共用同一份实现：手工补录/边端上行与 PLC 出垛
+// 必须走完全相同的幂等、进度累加与追溯关联逻辑，
+// 否则同一种实物事实会因入口不同而算出不同结果。
+func processPackingCompleteTx(tx *gorm.DB, req PackingCompleteRequest) (*model.Pallet, error) {
 	if req.PalletCode == "" {
 		return nil, fmt.Errorf("栈板编码为空")
 	}
 
-	var pallet *model.Pallet
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		// 幂等：已存在就直接返回，不重复做任何副作用
-		var existing model.Pallet
-		if err := tx.Where("code = ?", req.PalletCode).First(&existing).Error; err == nil {
-			pallet = &existing
-			return nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
+	// 幂等：已存在就直接返回，不重复做任何副作用
+	var existing model.Pallet
+	if err := tx.Where("code = ?", req.PalletCode).First(&existing).Error; err == nil {
+		return &existing, nil
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
 
-		weight := req.TotalWeight
-		pallet = &model.Pallet{
-			Code:           req.PalletCode,
-			LotID:          req.LotID,
-			GradeCode:      req.GradeCode,
-			Layers:         req.Layers,
-			BobbinCount:    req.BobbinCount,
-			PackingOrderID: req.PackingOrderID,
-			PalletizerID:   req.PalletizerID,
-			ProductDate:    req.ProductDate,
-			DailyID:        req.DailyID,
-			Status:         "created",
-		}
-		// 0 权重视为"未上报"，存 NULL 而不是 0.000，
-		// 否则报表里会把它当成真实重量参与平均。
-		if req.TotalWeight != 0 {
-			pallet.TotalWeight = &weight
-		}
-		if err := tx.Create(pallet).Error; err != nil {
-			return err
-		}
+	weight := req.TotalWeight
 
-		// 建立栈板-丝饼关联，并把丝饼置为"已包装"。
-		// 用 OnConflict DoNothing：同一锭重复上报不该让整垛失败。
-		if len(req.BobbinIDs) > 0 {
-			now := time.Now()
-			links := make([]model.PalletBobbin, 0, len(req.BobbinIDs))
-			for _, id := range req.BobbinIDs {
-				if id <= 0 {
-					continue
-				}
-				links = append(links, model.PalletBobbin{
-					PalletID:  pallet.ID,
-					BobbinID:  id,
-					CreatedAt: now,
-				})
+	// 包装单是可选归属字段，不能让一个坏 id 吞掉整垛实物记录：
+	// completeProgress 查不到单会返回错误，事务随即回滚，
+	// 刚插入的 pallet / pallet_bobbins / 丝饼状态一起消失，
+	// 而边端事件已确认、无法重放。这里先确认归属存在，
+	// 不存在就按"无归属"落垛并告警，不改动任何已有包装单进度。
+	packingOrderID := req.PackingOrderID
+	if packingOrderID != nil {
+		var n int64
+		if err := tx.Model(&model.PackingOrder{}).Where("id = ?", *packingOrderID).Count(&n).Error; err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			logger.L.Warnw("packing complete: 包装单不存在，按无归属落垛",
+				"pallet_code", req.PalletCode, "packing_order_id", *packingOrderID)
+			packingOrderID = nil
+		}
+	}
+
+	pallet := &model.Pallet{
+		Code:           req.PalletCode,
+		LotID:          req.LotID,
+		GradeCode:      req.GradeCode,
+		Layers:         req.Layers,
+		BobbinCount:    req.BobbinCount,
+		PackingOrderID: packingOrderID,
+		PalletizerID:   req.PalletizerID,
+		ProductDate:    req.ProductDate,
+		DailyID:        req.DailyID,
+		Status:         "created",
+	}
+	// 0 权重视为"未上报"，存 NULL 而不是 0.000，
+	// 否则报表里会把它当成真实重量参与平均。
+	if req.TotalWeight != 0 {
+		pallet.TotalWeight = &weight
+	}
+	if err := tx.Create(pallet).Error; err != nil {
+		return nil, err
+	}
+
+	// 建立栈板-丝饼关联，并把丝饼置为"已包装"。
+	// 用 OnConflict DoNothing：同一锭重复上报不该让整垛失败。
+	if len(req.BobbinIDs) > 0 {
+		now := time.Now()
+		links := make([]model.PalletBobbin, 0, len(req.BobbinIDs))
+		for _, id := range req.BobbinIDs {
+			if id <= 0 {
+				continue
 			}
-			if len(links) > 0 {
-				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
-					Create(&links).Error; err != nil {
-					return err
-				}
-				if err := tx.Model(&model.Bobbin{}).
-					Where("id IN ?", req.BobbinIDs).
-					Updates(map[string]any{
-						"status":           "packed",
-						"current_position": "pallet",
-						"updated_at":       now,
-					}).Error; err != nil {
-					return err
-				}
+			links = append(links, model.PalletBobbin{
+				PalletID:  pallet.ID,
+				BobbinID:  id,
+				CreatedAt: now,
+			})
+		}
+		if len(links) > 0 {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+				Create(&links).Error; err != nil {
+				return nil, err
+			}
+			if err := tx.Model(&model.Bobbin{}).
+				Where("id IN ?", req.BobbinIDs).
+				Updates(map[string]any{
+					"status":           "packed",
+					"current_position": "pallet",
+					"updated_at":       now,
+				}).Error; err != nil {
+				return nil, err
 			}
 		}
+	}
 
-		if req.PackingOrderID != nil {
-			return completeProgress(tx, *req.PackingOrderID, req.BobbinCount)
+	if packingOrderID != nil {
+		if err := completeProgress(tx, *packingOrderID, req.BobbinCount); err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("process packing: %w", err)
 	}
 	return pallet, nil
 }

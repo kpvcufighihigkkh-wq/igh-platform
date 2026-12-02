@@ -15,7 +15,12 @@ type PickingOrder struct {
 }
 
 type PackingOrder struct {
-	ID             int64      `gorm:"primaryKey" json:"id"`
+	ID int64 `gorm:"primaryKey" json:"id"`
+	// Code 是包装单的跨端业务编码（见 shared/packingcode）。
+	// 用指针表示"可空"：存量行没有编码，必须保持 NULL 而不是空串——
+	// 空串会参与唯一索引，第二张存量单迁移时就撞 UNIQUE；
+	// NULL 在 PostgreSQL 与 SQLite 上都不参与唯一性判断。
+	Code           *string    `gorm:"size:64;uniqueIndex" json:"code,omitempty"`
 	PickingOrderID *int64     `json:"picking_order_id,omitempty"`
 	PalletizerID   int64     `json:"palletizer_id"`
 	LotID          int64     `gorm:"index" json:"lot_id"`

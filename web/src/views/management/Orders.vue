@@ -123,6 +123,8 @@ const showPackModal = ref(false)
 const packForm = ref({ lot_id: 1, palletizer_id: 1, grade_code: 'AA', target_quantity: 48 })
 
 const packColumns = [
+  // 业务单号：与边端对齐的唯一键；中心补码，本页只读展示
+  { title: '单号', key: 'code', width: 190, render: (r: any) => r.code || '—' },
   { title: 'ID', key: 'id', width: 60 },
   { title: '批次', key: 'lot_id', width: 60 },
   { title: '等级', key: 'grade_code', width: 60 },
