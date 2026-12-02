@@ -661,7 +661,9 @@ func (h *handler) getBobbinByCode(c *gin.Context) {
 			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "丝饼不存在"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		// 不把底层错误回显到页面：SQL 文本会连表名一起带出去，
+		// 现场只需要一句系统故障，定位留给服务端日志。
+		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: "查询丝饼失败"})
 		return
 	}
 

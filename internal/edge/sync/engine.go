@@ -47,6 +47,11 @@ type Engine struct {
 	builtinHandlers map[string]CommandHandler
 	configApplier   ConfigApplier
 	updateNotifier  UpdateNotifier
+
+	// flushOps / flushEvents 是心跳上行的两个通道，可注入以便测试断言顺序。
+	// 生产装配为 outbox.Flush / outbound.Flush，测试里换成记录调用顺序的桩。
+	flushOps    func() (int, error)
+	flushEvents func() int
 }
 
 func NewEngine(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, version string) *Engine {
@@ -55,7 +60,7 @@ func NewEngine(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, vers
 	outbound := NewOutbound(transport, q)
 	inbound := NewInbound(transport, db, p.SyncSpec())
 
-	return &Engine{
+	e := &Engine{
 		transport:       transport,
 		outbound:        outbound,
 		inbound:         inbound,
@@ -67,6 +72,10 @@ func NewEngine(cfg *config.EdgeConfig, db *gorm.DB, p plugin.StationPlugin, vers
 		stopCh:          make(chan struct{}),
 		builtinHandlers: make(map[string]CommandHandler),
 	}
+	// 注入而不是在 Start 里内联调用：顺序本身是业务约束，要能被测试断言。
+	e.flushOps = e.outbox.Flush
+	e.flushEvents = e.outbound.Flush
+	return e
 }
 
 func (e *Engine) SetConfigApplier(ca ConfigApplier)            { e.configApplier = ca }
@@ -120,13 +129,7 @@ func (e *Engine) Start() {
 			e.doHeartbeat()
 			// 手工操作先于 PLC 事件上行：落垛事件要按包装单业务编码解析，
 			// 建单 op 在同一批心跳里必须先生效，否则中心会把垛记成无归属。
-			if e.outbox != nil {
-				if _, err := e.outbox.Flush(); err != nil {
-					logger.L.Warnw("outbox flush failed", "error", err)
-				}
-			}
-			flushed := e.outbound.Flush()
-			e.uploadCount += int64(flushed)
+			e.flushOnce()
 		case <-syncTicker.C:
 			if e.online {
 				e.inbound.Pull()
@@ -137,6 +140,22 @@ func (e *Engine) Start() {
 			logger.L.Info("sync engine stopped")
 			return
 		}
+	}
+}
+
+// flushOnce 按固定顺序上行一次：先手工操作（outbox），再 PLC 事件（outbound）。
+//
+// 顺序不可交换：落垛事件按包装单业务编码解析，建单/开始 op 必须先生效，
+// 否则同一批里中心查不到单，会把垛记成无归属。outbox 失败不阻断事件上行
+// ——两条通道独立，一条积压不能把 PLC 事件一起堵住。
+func (e *Engine) flushOnce() {
+	if e.flushOps != nil {
+		if _, err := e.flushOps(); err != nil {
+			logger.L.Warnw("outbox flush failed", "error", err)
+		}
+	}
+	if e.flushEvents != nil {
+		e.uploadCount += int64(e.flushEvents())
 	}
 }
 
