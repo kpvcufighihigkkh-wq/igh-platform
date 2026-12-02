@@ -137,6 +137,8 @@ func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
 
 	// 上料：把丝饼标记为"在包装工位"。
 	// 打包机出垛时按这个标记回查锭列表，没有它追溯链就断在这里。
+	// 扫码枪给的是标签编码，先经 by-code 换成 id 才能调用 intake。
+	rg.GET("/bobbins/by-code", h.getBobbinByCode)
 	rg.POST("/bobbins/intake", h.intakeBobbins)
 	rg.GET("/bobbins/packing", h.listPackingBobbins)
 

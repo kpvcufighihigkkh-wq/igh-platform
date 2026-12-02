@@ -634,6 +634,53 @@ func (h *handler) intakeBobbins(c *gin.Context) {
 	}})
 }
 
+// getBobbinByCode 按业务编码查丝饼，是扫码上料的第一步。
+//
+// 扫码枪读出的是标签编码，而 /bobbins/intake 只收自增 id；
+// 没有这条查询，现场就没法把"扫到的标签"换成"要上料的锭"，
+// 上料入口等于形同虚设，打包机出垛时也回查不到明细。
+//
+// 只返回页面用得到的最小字段：model.Bobbin 里的 rev、vision_*、position_detail
+// 等都是边端内部列，暴露成协议会把内部结构固定下来，后续难以调整。
+func (h *handler) getBobbinByCode(c *gin.Context) {
+	code := strings.TrimSpace(c.Query("code"))
+	if code == "" {
+		// 空串不是有效业务键（bobbins.code 的部分唯一索引允许空串），
+		// 放行会命中任意一条无码存量行，上料就挂到错误的锭上。
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "缺少丝饼编码"})
+		return
+	}
+
+	var b model.Bobbin
+	err := h.db.Select("id", "code", "lot_id", "current_position", "status", "final_grade", "sorting_grade").
+		Where("code = ?", code).First(&b).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// 扫错、贴错、别的产线的锭是现场常态：404 让页面能说"查无此丝饼"，
+			// 而不是把可修正的输入问题报成系统故障。
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "丝饼不存在"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		return
+	}
+
+	// 页面只展示一个"等级"：优先最终等级；未做最终判级时用分拣等级顶上，
+	// 否则刚下线的锭会显示成空白，现场无法核对。
+	grade := b.FinalGrade
+	if grade == "" {
+		grade = b.SortingGrade
+	}
+	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{
+		"id":               b.ID,
+		"code":             b.Code,
+		"lot_id":           b.LotID,
+		"current_position": b.CurrentPosition,
+		"status":           b.Status,
+		"grade":            grade,
+	}})
+}
+
 // listPackingBobbins 列出当前在包装工位待装的丝饼。
 //
 // 现场用来核对"扫进来的锭是不是都在"，也是出垛时回查的同一批数据。

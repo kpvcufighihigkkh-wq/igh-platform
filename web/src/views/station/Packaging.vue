@@ -57,6 +57,40 @@
           </div>
         </section>
 
+        <!-- 扫码上料：打包机出垛按 current_position='packing' 回查锭明细，
+             没有这个入口现场就从不调用 intake，栈板只能记锭数、不知道是哪几锭。 -->
+        <section class="panel scan-panel">
+          <div class="panel-head">
+            <h2>扫码上料</h2>
+            <span class="muted total">已扫 {{ scanList.length }} 锭</span>
+          </div>
+          <input
+            ref="scanInput"
+            v-model="scanCode"
+            class="scan-input"
+            placeholder="扫描丝饼标签后回车"
+            autocomplete="off"
+            @keyup.enter="lookupBobbin"
+          />
+          <div class="scan-status" :class="scanState">{{ scanMessage }}</div>
+          <div class="scan-list">
+            <div v-for="b in scanList" :key="b.id" class="scan-item">
+              <span class="mono ellipsis" :title="b.code">{{ b.code }}</span>
+              <span class="mono muted">{{ b.grade || '—' }}</span>
+              <span class="muted ellipsis">{{ positionText(b.current_position) }}</span>
+            </div>
+            <div v-if="!scanList.length" class="empty-hint">尚未扫码</div>
+          </div>
+          <div class="scan-actions">
+            <button class="scan-btn primary" :disabled="!scanList.length || submitting" @click="submitIntake">
+              {{ submitting ? '提交中…' : '提交上料' }}
+            </button>
+            <button class="scan-btn" :disabled="!scanList.length || submitting" @click="clearScan">
+              清空上料
+            </button>
+          </div>
+        </section>
+
         <section class="panel side-panel">
           <h2>当前订单</h2>
           <template v-if="activeOrder">
@@ -201,6 +235,109 @@ const pallets = ref<any[]>([])
 const lots = ref<any[]>([])
 const showPrint = ref(false)
 const printPreset = ref<any>({})
+
+// --- 扫码上料 ---
+// 扫码枪给的是标签编码，intake 只收自增 id，所以先调 by-code 换 id。
+type PendingBobbin = { id: number; code: string; grade: string; current_position: string }
+const scanInput = ref<HTMLInputElement>()
+const scanCode = ref('')
+const scanList = ref<PendingBobbin[]>([])
+const scanState = ref<'idle' | 'ok' | 'bad'>('idle')
+const scanMessage = ref('等待扫码')
+const scanning = ref(false)
+const submitting = ref(false)
+
+function positionText(p?: string) {
+  if (p === 'packing') return '在包装工位'
+  if (p === 'pallet') return '已上垛'
+  if (p === 'warehouse') return '仓库'
+  return p || '—'
+}
+
+function focusScan() {
+  scanInput.value?.focus()
+}
+
+// lookupBobbin 扫码后把编码换成待上料条目。
+// 404 是现场常态（扫错、贴错、别的产线的锭），单独给明确措辞。
+async function lookupBobbin() {
+  const code = scanCode.value.trim()
+  if (!code || scanning.value) return
+  scanning.value = true
+  try {
+    const r: any = await http.get('/bobbins/by-code', { params: { code } })
+    const b = r.data
+    if (!b?.id) {
+      scanState.value = 'bad'
+      scanMessage.value = '查无此丝饼，请确认标签'
+      return
+    }
+    // 同一锭重复扫是常见的误触：重复加入会让上料数量虚高。
+    if (scanList.value.some(x => x.id === b.id)) {
+      scanState.value = 'bad'
+      scanMessage.value = `${b.code} 已在待上料列表`
+      return
+    }
+    scanList.value.push({
+      id: b.id,
+      code: b.code,
+      grade: b.grade || '',
+      current_position: b.current_position || '',
+    })
+    scanState.value = 'ok'
+    scanMessage.value = `已加入：${b.code}`
+  } catch (e: any) {
+    scanState.value = 'bad'
+    scanMessage.value = e?.response?.status === 404
+      ? '查无此丝饼，请确认标签'
+      : (e?.response?.data?.message || '查询失败')
+  } finally {
+    scanCode.value = ''
+    scanning.value = false
+    focusScan()
+  }
+}
+
+// submitIntake 提交本批扫码结果。
+// accepted/problems 都原样展示：被拒的锭（不存在、已上垛）要让人当场补，
+// 只报"提交成功"会让缺口一直留到出垛才发现。
+async function submitIntake() {
+  if (!scanList.value.length || submitting.value) return
+  submitting.value = true
+  try {
+    const r: any = await http.post('/bobbins/intake', {
+      bobbin_ids: scanList.value.map(b => b.id),
+    })
+    const accepted = r.data?.count ?? 0
+    const problems: string[] = r.data?.problems || []
+    if (problems.length) {
+      message.warning(`已上料 ${accepted} 锭，${problems.length} 锭未受理：${problems.join('；')}`)
+      // 有未受理项时保留清单：被拒的锭（不存在、已上垛）要让人当场处理，
+      // 直接清空会让人无从知道刚才扫的是哪几锭，缺口拖到出垛才发现。
+    } else {
+      message.success(`已上料 ${accepted} 锭`)
+      // 全部受理才清空，下一盘从空表开始扫，避免旧条目被重复提交。
+      scanList.value = []
+    }
+    scanState.value = 'idle'
+    scanMessage.value = '等待扫码'
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '提交上料失败')
+  } finally {
+    submitting.value = false
+    focusScan()
+  }
+}
+
+// 清空上料只丢弃本地未提交的清单，不调用 intake 的 replace。
+// replace=true 会连带清掉上一盘仍在包装工位等出垛的锭，误点会让打包机
+// 回查落空、栈板丢明细；真要换盘清除，应由上料流程而不是这个按钮负责。
+function clearScan() {
+  scanList.value = []
+  scanState.value = 'idle'
+  scanMessage.value = '等待扫码'
+  focusScan()
+}
 
 // 垛型来自现场配置（/edge/config 的 applied.pallets）。
 // 不写死层数与列数：不同产品/包装机的垛型不同，且 PLC 只给得出总层数。
@@ -547,6 +684,8 @@ onMounted(() => {
   loadLayout()
   loadPlc()
   loadAllLots()
+  // 工位开机即待扫码：不自动聚焦的话，操作工得先点一下输入框才能扫。
+  focusScan()
   timer = setInterval(() => { tick(); load() }, 5000)
   plcTimer = setInterval(loadPlc, 1000)
 })
@@ -604,6 +743,26 @@ onUnmounted(() => { clearInterval(timer); clearInterval(plcTimer) })
 }
 
 .side-panel { flex:1; display:flex; flex-direction:column; min-height:0; }
+
+/* 扫码上料：宽度与订单栏同列，触摸尺寸沿用本页 44px 的按钮基线 */
+.scan-panel { flex:1; display:flex; flex-direction:column; min-height:0; min-width:0; }
+.scan-input { height:56px; padding:0 12px; border:1px solid var(--line); border-radius:2px;
+  background:var(--plate); color:var(--graphite); font-family:var(--font-mono); font-size:18px; }
+.scan-input:focus { outline:none; border-color:var(--steel); }
+.scan-status { padding:8px 0; font-size:15px; color:var(--steel); }
+.scan-status.ok { color:var(--graphite); }
+.scan-status.bad { color:var(--warn); }
+.scan-list { flex:1; overflow-y:auto; min-height:0; }
+.scan-item { display:flex; gap:12px; align-items:center; padding:8px; border-bottom:1px solid var(--line-soft);
+  font-size:15px; color:var(--graphite); }
+.scan-item > :first-child { flex:1; min-width:0; }
+.scan-actions { display:flex; gap:12px; margin-top:12px; flex-shrink:0; }
+.scan-btn { flex:1; height:52px; border:1px solid var(--line); border-radius:2px;
+  background:var(--plate); color:var(--graphite); font-size:18px; font-weight:600; cursor:pointer; }
+.scan-btn:hover:not(:disabled) { border-color:var(--steel); }
+.scan-btn.primary { border-color:var(--igh-red); background:var(--igh-red); color:#fff; }
+.scan-btn.primary:hover:not(:disabled) { background:var(--igh-red-hover); }
+.scan-btn:disabled { color:var(--line); border-color:var(--line); background:var(--plate); cursor:not-allowed; }
 .order-progress { margin-bottom:12px; }
 .kv { display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line-soft); font-size:17px; color:var(--graphite); }
 .plc-count { margin-bottom:16px; font-family:var(--font-display); font-size:44px; font-weight:600; color:var(--graphite); font-variant-numeric:tabular-nums; }
