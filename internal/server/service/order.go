@@ -213,9 +213,41 @@ func processPackingCompleteTx(tx *gorm.DB, req PackingCompleteRequest) (*model.P
 		return nil, fmt.Errorf("栈板编码为空")
 	}
 
-	// 幂等：已存在就直接返回，不重复做任何副作用
+	// 幂等：已存在就不重复建行。但"先落垛、后建单"的垛当时是无归属的，
+	// 这里补挂一次：只有在本地归属为空且本次带了有效归属时才回填，
+	// 避免重放覆盖已有归属或重复累加进度。
 	var existing model.Pallet
 	if err := tx.Where("code = ?", req.PalletCode).First(&existing).Error; err == nil {
+		if req.PackingOrderID != nil && existing.PackingOrderID == nil {
+			var n int64
+			if err := tx.Model(&model.PackingOrder{}).Where("id = ?", *req.PackingOrderID).Count(&n).Error; err != nil {
+				return nil, err
+			}
+			if n > 0 {
+				res := tx.Model(&model.Pallet{}).
+					Where("id = ? AND packing_order_id IS NULL", existing.ID).
+					Update("packing_order_id", *req.PackingOrderID)
+				if res.Error != nil {
+					return nil, res.Error
+				}
+				// 只有本次真正抢到回填的才累加进度：并发下另一个事务可能
+				// 已经挂好归属，RowsAffected=0 时再累加会把进度算两遍。
+				if res.RowsAffected == 1 {
+					existing.PackingOrderID = req.PackingOrderID
+					if err := completeProgress(tx, *req.PackingOrderID, existing.BobbinCount); err != nil {
+						return nil, err
+					}
+					logger.L.Infow("packing complete: 无归属垛已补挂包装单",
+						"pallet_code", existing.Code, "packing_order_id", *req.PackingOrderID)
+				}
+			}
+		} else if req.PackingOrderID != nil && existing.PackingOrderID != nil &&
+			*req.PackingOrderID != *existing.PackingOrderID {
+			logger.L.Warnw("packing complete: 垛已有归属，忽略本次不同归属",
+				"pallet_code", existing.Code,
+				"existing_order_id", *existing.PackingOrderID,
+				"incoming_order_id", *req.PackingOrderID)
+		}
 		return &existing, nil
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err

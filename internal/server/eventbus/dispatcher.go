@@ -433,8 +433,11 @@ func (d *Dispatcher) handlePackingComplete(event types.EdgeEvent) {
 	}
 	// 归属包装单只按业务编码解析：边端自增 id 与中心不同域，
 	// 拿边端 id 直接当中心 id 会把垛挂到中心别的单上，且难以发现。
-	// 编码查不到说明该单还没同步到中心，按无归属落垛并告警
-	// （实体垛已经堆出来了，不能因此丢）。
+	//
+	// 编码查不到时仍按无归属落垛（实体垛已经堆出来了，不能因此丢）。
+	// 正常情况下不会走到这里：outbox 的手工操作先于事件队列上行，
+	// 建单 op 已先落中心。真查不到说明建单 op 已 dead 或尚未送达，
+	// 需要现场核对；这垛可用同编码再次手工补录触发回填归属。
 	if code := firstString(p, "packing_order_code"); code != "" {
 		var orderID int64
 		if err := d.db.Raw("SELECT id FROM packing_orders WHERE code = ?", code).

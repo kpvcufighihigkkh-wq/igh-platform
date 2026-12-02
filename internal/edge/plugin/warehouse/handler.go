@@ -95,8 +95,12 @@ func (h *handler) allocateSlot(c *gin.Context) {
 
 	// 预留失败必须报错：返回 200 会让现场以为库位已经占住，
 	// 实际没占，下一车可能分到同一个位置。
+	//
+	// 同时递增 rev：预留是本地事实变更，不递增的话重启后全量拉取
+	// 会用中心旧行（empty）整行覆盖，库位被打回空闲。
 	if err := h.db.Model(&slot).Updates(map[string]any{
 		"status": "reserved", "updated_at": time.Now(),
+		"rev": gorm.Expr("rev + 1"),
 	}).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return

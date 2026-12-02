@@ -118,15 +118,15 @@ func (e *Engine) Start() {
 		select {
 		case <-heartbeatTicker.C:
 			e.doHeartbeat()
-			flushed := e.outbound.Flush()
-			e.uploadCount += int64(flushed)
-			// 手工操作上行随心跳周期补传：断网时留在 edge_outbox，
-			// 恢复后由 Flush 按指数退避自然追上。
+			// 手工操作先于 PLC 事件上行：落垛事件要按包装单业务编码解析，
+			// 建单 op 在同一批心跳里必须先生效，否则中心会把垛记成无归属。
 			if e.outbox != nil {
 				if _, err := e.outbox.Flush(); err != nil {
 					logger.L.Warnw("outbox flush failed", "error", err)
 				}
 			}
+			flushed := e.outbound.Flush()
+			e.uploadCount += int64(flushed)
 		case <-syncTicker.C:
 			if e.online {
 				e.inbound.Pull()

@@ -418,6 +418,10 @@ func (c *PalletizerController) persistLocal(
 				"status":           "packed",
 				"current_position": "pallet",
 				"updated_at":       c.now(),
+				// 与状态同一次事实写入：不递增 rev 的话，
+				// 重启后全量拉取会用中心旧值把"已上垛"覆盖回原位置，
+				// 同一锭可能再次被装箱且追溯断链（与判级/称重同一语义）。
+				"rev": gorm.Expr("rev + 1"),
 			}).Error
 	})
 }
@@ -495,11 +499,20 @@ func (c *PalletizerController) bobbinsInPacking(lotCode string, limit int) []int
 func (c *PalletizerController) openPackingOrderCode(lotCode string) string {
 	var lot model.Lot
 	if err := c.db.Where("code = ?", lotCode).First(&lot).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			// 查询故障不能静默当成"没有在途单"：那会让本垛无声无归属。
+			logger.L.Warnw("palletizer: 查询批次失败，本垛按无归属出垛",
+				"lot_code", lotCode, "error", err)
+		}
 		return ""
 	}
 	var orders []model.PackingOrder
-	c.db.Where("lot_id = ? AND status = ?", lot.ID, "in_progress").
-		Limit(2).Find(&orders)
+	if err := c.db.Where("lot_id = ? AND status = ?", lot.ID, "in_progress").
+		Limit(2).Find(&orders).Error; err != nil {
+		logger.L.Warnw("palletizer: 查询进行中包装单失败，本垛按无归属出垛",
+			"lot_code", lotCode, "error", err)
+		return ""
+	}
 	if len(orders) != 1 || orders[0].Code == nil {
 		return ""
 	}

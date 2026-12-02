@@ -776,14 +776,14 @@ func (s *EdgeOpService) applyPalletComplete(tx *gorm.DB, in OpsInput) applyOutco
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return retryableOutcome(err.Error())
 			}
-			// 归属单还没到中心：先把垛落下（实物已出），只告警。
-			// 进度等订单建好后由后续重复投递或人工补，不因此丢整垛。
-			logger.L.Warnw("pallet complete: 包装单未到中心，按无归属落垛",
-				"pallet_code", palletCode, "packing_order_code", code)
-		} else {
-			id := order.ID
-			req.PackingOrderID = &id
+			// 订单建单 op 与落垛 op 走同一条 outbox，且建单在前；
+			// 查不到只可能是建单还没送达（或建单已 dead）。这里返回
+			// retryable 让落垛等建单，而不是按无归属落库——一旦 applied，
+			// 同 op_key 重放只回放结果，这垛就永久失去归属，没有补挂通道。
+			return retryableOutcome("packing order not found: " + code)
 		}
+		id := order.ID
+		req.PackingOrderID = &id
 	}
 
 	pallet, err := processPackingCompleteTx(tx, req)

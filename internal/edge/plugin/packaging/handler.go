@@ -71,7 +71,9 @@ func (h *handler) startPickingOrder(c *gin.Context) {
 		"started_at": now,
 	})
 	if result.RowsAffected == 0 {
-		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "order not in pending status"})
+		// 状态已被另一端改过：与中心 writeOrderError 口径一致返回 409，
+		// 而不是 400（400 会让客户端误以为是请求格式有错）。
+		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "order not in pending status"})
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})
@@ -85,7 +87,7 @@ func (h *handler) completePickingOrder(c *gin.Context) {
 		"completed_at": now,
 	})
 	if result.RowsAffected == 0 {
-		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "order not in progress"})
+		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "order not in progress"})
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})
@@ -304,7 +306,8 @@ func (h *handler) startPackingOrder(c *gin.Context) {
 		"started_at": now,
 	})
 	if result.RowsAffected == 0 {
-		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "order not in pending status"})
+		// 与 startPickingOrder 同一口径：状态不符是冲突而不是请求错误。
+		c.JSON(http.StatusConflict, types.Response{Code: 409, Message: "order not in pending status"})
 		return
 	}
 	c.JSON(http.StatusOK, types.Response{Code: 0})
@@ -487,9 +490,14 @@ func (h *handler) intakeBobbins(c *gin.Context) {
 	var problems []string
 	err := h.db.Transaction(func(tx *gorm.DB) error {
 		if req.Replace {
+			// 清场同样是本地事实变更：递增 rev，避免重启后下行用中心旧值
+			// 把刚清掉的 packing 标记又打回来。
 			if err := tx.Model(&model.Bobbin{}).
 				Where("current_position = ?", "packing").
-				Update("current_position", "warehouse").Error; err != nil {
+				Updates(map[string]any{
+					"current_position": "warehouse",
+					"rev":              gorm.Expr("rev + 1"),
+				}).Error; err != nil {
 				return err
 			}
 		}
@@ -518,10 +526,13 @@ func (h *handler) intakeBobbins(c *gin.Context) {
 				detail["palletizer"] = req.PalletizerID
 			}
 			raw, _ := json.Marshal(detail)
+			// rev 与 current_position 同一次事实写入：不递增的话，
+			// 重启后的全量拉取会用中心旧值覆盖 packing 标记（见 Inbound 的 rev 守卫）。
 			if err := tx.Model(&model.Bobbin{}).Where("id = ?", id).Updates(map[string]any{
 				"current_position": "packing",
 				"position_detail":  string(raw),
 				"updated_at":       time.Now(),
+				"rev":              gorm.Expr("rev + 1"),
 			}).Error; err != nil {
 				return err
 			}
