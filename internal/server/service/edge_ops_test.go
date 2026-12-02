@@ -28,7 +28,7 @@ func opTestDB(t *testing.T) *gorm.DB {
 		&model.Lot{}, &model.Bobbin{}, &model.WeighingRule{},
 		&model.ProductionLine{}, &model.Doffing{}, &model.Trolley{},
 		&model.Pallet{}, &model.Warehouse{}, &model.WarehouseSlot{},
-		&model.EdgeOp{},
+		&model.PackingOrder{}, &model.EdgeOp{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -387,5 +387,119 @@ func TestProcessBatch_TrolleyNoRFIDAllowsMultiple(t *testing.T) {
 		if res[0].Status != OpApplied {
 			t.Fatalf("第 %d 辆空卡油车应成功，status=%q err=%s", num, res[0].Status, res[0].Error)
 		}
+	}
+}
+
+// 手工补录的栈板按业务编码挂到中心包装单，并累加进度。
+// 边端自增 id 与中心不同域，payload 只能带编码。
+func TestProcessBatch_PalletCompleteByOrderCode(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	code := "PK-edge-1-261130-0001"
+	order := model.PackingOrder{Code: &code, LotID: lot.ID, GradeCode: "AA",
+		TargetQuantity: 48, Status: "in_progress"}
+	db.Create(&order)
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|pallet.complete|PLT-1|0", EventType: "pallet.complete",
+		BizKey: "PLT-1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"pallet_code": "PLT-1", "lot_code": "LOT1", "grade_code": "AA",
+			"bobbin_count": 12, "layers": 3, "total_weight": 37.5,
+			"packing_order_code": code,
+		}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res)
+	}
+
+	var p model.Pallet
+	if err := db.Where("code = ?", "PLT-1").First(&p).Error; err != nil {
+		t.Fatalf("栈板未落库: %v", err)
+	}
+	if p.PackingOrderID == nil || *p.PackingOrderID != order.ID {
+		t.Fatalf("栈板归属 = %v, want %d", p.PackingOrderID, order.ID)
+	}
+	if p.TotalWeight == nil || *p.TotalWeight != 37.5 {
+		t.Fatalf("重量 = %v", p.TotalWeight)
+	}
+	var reloaded model.PackingOrder
+	db.First(&reloaded, order.ID)
+	if reloaded.PackedQuantity != 12 {
+		t.Fatalf("packed_quantity = %d, want 12", reloaded.PackedQuantity)
+	}
+
+	// 重复投递同一栈板：幂等回放，不重复累加。
+	again := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|pallet.complete|PLT-1|0", EventType: "pallet.complete",
+		BizKey: "PLT-1", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"pallet_code": "PLT-1", "lot_code": "LOT1", "grade_code": "AA",
+			"bobbin_count": 12, "layers": 3, "packing_order_code": code,
+		}),
+	}})
+	if again[0].Status != OpApplied {
+		t.Fatalf("replay = %+v", again)
+	}
+	db.First(&reloaded, order.ID)
+	if reloaded.PackedQuantity != 12 {
+		t.Fatalf("重放后 packed_quantity = %d, want 12", reloaded.PackedQuantity)
+	}
+}
+
+// 包装单未到中心时不能丢垛：按无归属落库，等单到了再人工补挂。
+func TestProcessBatch_PalletCompleteUnknownOrderKeepsPallet(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	svc := NewEdgeOpService(db)
+
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|pallet.complete|PLT-9|0", EventType: "pallet.complete",
+		BizKey: "PLT-9", BizRev: 0,
+		Payload: mustJSON(t, map[string]any{
+			"pallet_code": "PLT-9", "lot_code": "LOT1", "grade_code": "A",
+			"bobbin_count": 6, "layers": 2, "packing_order_code": "PK-missing",
+		}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res)
+	}
+	var p model.Pallet
+	if err := db.Where("code = ?", "PLT-9").First(&p).Error; err != nil {
+		t.Fatalf("栈板未落库: %v", err)
+	}
+	if p.PackingOrderID != nil {
+		t.Fatalf("未知单不应挂归属，实际 = %v", p.PackingOrderID)
+	}
+}
+
+// 人工完成带 packed_quantity：中心按边端最终值补齐，不覆盖更大的已有计数。
+func TestProcessBatch_PackingOrderCompleteCarriesQuantity(t *testing.T) {
+	db := opTestDB(t)
+	lot := model.Lot{Code: "LOT1", Status: "active"}
+	db.Create(&lot)
+	code := "PK-edge-1-261130-0002"
+	order := model.PackingOrder{Code: &code, LotID: lot.ID, GradeCode: "AA",
+		TargetQuantity: 48, PackedQuantity: 0, Status: "in_progress"}
+	db.Create(&order)
+
+	svc := NewEdgeOpService(db)
+	res := svc.ProcessBatch("edge-1", []OpsInput{{
+		OpKey: "edge-1|packing_order.complete|" + code + "|1", EventType: "packing_order.complete",
+		BizKey: code, BizRev: 1,
+		Payload: mustJSON(t, map[string]any{
+			"code": code, "status": "completed", "packed_quantity": 36,
+		}),
+	}})
+	if res[0].Status != OpApplied {
+		t.Fatalf("results = %+v", res)
+	}
+	var reloaded model.PackingOrder
+	db.First(&reloaded, order.ID)
+	if reloaded.Status != "completed" || reloaded.PackedQuantity != 36 {
+		t.Fatalf("order = %+v", reloaded)
 	}
 }

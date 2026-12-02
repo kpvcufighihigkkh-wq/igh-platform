@@ -243,6 +243,12 @@ func (c *PalletizerController) buildEvent(dev config.PLCDevice, values map[strin
 		payload["bobbin_ids"] = bobbinIDs
 	}
 
+	// 归属包装单：只有"该批次恰有一张进行中单"时才认定，其余不猜。
+	// 带上业务编码而不是自增 id，中心按编码解析，避免两端 id 域不同挂错单。
+	if orderCode := c.openPackingOrderCode(lotCode); orderCode != "" {
+		payload["packing_order_code"] = orderCode
+	}
+
 	// 先在边端落一垛，再发事件。
 	//
 	// 顺序不能反：nextDailyID 是按本地已落的垛数算的，
@@ -479,6 +485,25 @@ func (c *PalletizerController) bobbinsInPacking(lotCode string, limit int) []int
 		ids = append(ids, b.ID)
 	}
 	return ids
+}
+
+// openPackingOrderCode 取该批次当前唯一进行中的包装单编码。
+//
+// 只有一张 in_progress 时才算确定归属；0 张（没开单）或 ≥2 张（现场
+// 同时开了多单，无法判断这垛属于哪张）都返回空，中心按无归属落垛。
+// 宁可少挂，不可挂错——挂错单会让统计与追溯都错，且不易被发现。
+func (c *PalletizerController) openPackingOrderCode(lotCode string) string {
+	var lot model.Lot
+	if err := c.db.Where("code = ?", lotCode).First(&lot).Error; err != nil {
+		return ""
+	}
+	var orders []model.PackingOrder
+	c.db.Where("lot_id = ? AND status = ?", lot.ID, "in_progress").
+		Limit(2).Find(&orders)
+	if len(orders) != 1 || orders[0].Code == nil {
+		return ""
+	}
+	return strings.TrimSpace(*orders[0].Code)
 }
 
 // writeAck 回写"已处理"信号。

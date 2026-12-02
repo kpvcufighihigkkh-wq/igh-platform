@@ -6,16 +6,21 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
+	"github.com/igh-platform/igh-platform/internal/shared/packingcode"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
 	"gorm.io/gorm"
 )
 
 type handler struct {
 	db *gorm.DB
+	// edgeID 用于生成包装单编码与 outbox 的 op_key；为空时建单直接报错。
+	edgeID string
 }
 
 func (h *handler) listPickingOrders(c *gin.Context) {
@@ -111,20 +116,184 @@ func (h *handler) listPackingOrders(c *gin.Context) {
 	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{"total": total, "items": orders}})
 }
 
+// createPackingOrderReq 是建单的显式入参。
+//
+// 不再直接绑定 model.PackingOrder：那张表里有 id、packed_quantity、
+// status 等中心/边端各自的派生列，让客户端传等于把内部结构暴露成协议。
+type createPackingOrderReq struct {
+	LotID          int64  `json:"lot_id" binding:"required"`
+	GradeCode      string `json:"grade_code"`
+	TargetQuantity int    `json:"target_quantity" binding:"required,min=1"`
+	// PalletizerID 可选：包装工位页当前不采集，缺省 0 表示未指定打包机。
+	PalletizerID int64 `json:"palletizer_id"`
+	// Code 可选：外部系统已给定单号时沿用；为空时边端本地生成。
+	Code string `json:"code"`
+}
+
+var (
+	errPackingCodeExists = errors.New("包装单编码已存在")
+	errPackingCompleted  = errors.New("包装单已完成")
+	errPackingNoCode     = errors.New("包装单缺少业务编码")
+	errPackingBadState   = errors.New("包装单当前状态不允许完成")
+)
+
+// createPackingOrder 在边端建单。
+//
+// 本地写库、生成/校验编码、outbox 入队必须同事务：
+// 现场看到"单已建"与中心能收到这张单是同一个事实，
+// 任何一半成功都会造成两端长期不一致，而且没有对账通道能自动补上。
 func (h *handler) createPackingOrder(c *gin.Context) {
-	var order model.PackingOrder
-	if err := c.ShouldBindJSON(&order); err != nil {
+	var req createPackingOrderReq
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: err.Error()})
 		return
 	}
-	order.Status = "pending"
-	order.PackedQuantity = 0
-	order.CreatedAt = time.Now()
-	if err := h.db.Create(&order).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+
+	code := strings.TrimSpace(req.Code)
+	now := time.Now()
+	var order model.PackingOrder
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		// 批次必须已同步到本地：编一个中心解析不到的 lot_code 只会变成永久 retryable。
+		var lot model.Lot
+		if err := tx.Select("id", "code").First(&lot, req.LotID).Error; err != nil {
+			return err
+		}
+
+		if code == "" {
+			gen, err := packingcode.Next(tx, h.edgeID, now)
+			if err != nil {
+				return err
+			}
+			code = gen
+		} else {
+			var n int64
+			if err := tx.Model(&model.PackingOrder{}).Where("code = ?", code).Count(&n).Error; err != nil {
+				return err
+			}
+			if n > 0 {
+				return errPackingCodeExists
+			}
+		}
+
+		order = model.PackingOrder{
+			Code:           &code,
+			LotID:          lot.ID,
+			GradeCode:      req.GradeCode,
+			PalletizerID:   req.PalletizerID,
+			TargetQuantity: req.TargetQuantity,
+			PackedQuantity: 0,
+			Status:         "pending",
+			CreatedAt:      now,
+		}
+		if err := tx.Create(&order).Error; err != nil {
+			// 并发下预查可能都通过，最终仍由唯一索引裁决。
+			if isDuplicateKey(err) {
+				return errPackingCodeExists
+			}
+			return err
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPackingOrderCreate, code, 0, map[string]any{
+			"code":            code,
+			"lot_code":        lot.Code,
+			"grade_code":      req.GradeCode,
+			"palletizer_id":   req.PalletizerID,
+			"target_quantity": req.TargetQuantity,
+			"created_at":      now.Format(time.RFC3339),
+			"status":          "pending",
+		})
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errPackingCodeExists):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "批次不存在"})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
 		return
 	}
 	c.JSON(http.StatusCreated, types.Response{Code: 0, Data: order})
+}
+
+// completePackingOrder 人工结束一张包装单。
+//
+// 只有 pending/in_progress 可完成；已完成再次调用返回 409，
+// 避免重复点击在 outbox 里堆出第二条 complete。
+func (h *handler) completePackingOrder(c *gin.Context) {
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	if id <= 0 {
+		c.JSON(http.StatusBadRequest, types.Response{Code: 400, Message: "非法订单 id"})
+		return
+	}
+
+	now := time.Now()
+	var code string
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var order model.PackingOrder
+		if err := tx.First(&order, id).Error; err != nil {
+			return err
+		}
+		if order.Code == nil || strings.TrimSpace(*order.Code) == "" {
+			// 存量单没有编码就无法生成跨端业务键，不能发一条空 code 的操作。
+			return errPackingNoCode
+		}
+		code = strings.TrimSpace(*order.Code)
+		if order.Status == "completed" {
+			return errPackingCompleted
+		}
+		if order.Status != "pending" && order.Status != "in_progress" {
+			return errPackingBadState
+		}
+
+		result := tx.Model(&model.PackingOrder{}).
+			Where("id = ? AND status IN ?", id, []string{"pending", "in_progress"}).
+			Updates(map[string]any{"status": "completed", "completed_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			// 并发下已被另一端完成：保持 409，不重复入队。
+			return errPackingCompleted
+		}
+
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPackingOrderComplete, code, 1, map[string]any{
+			"code":         code,
+			"completed_at": now.Format(time.RFC3339),
+			"status":       "completed",
+			// 边端本地累计的完成数随完成事实一起上行：
+			// 中心可能因旧通道漏累加而停在 0，人工结束时以边端最终值为准。
+			"packed_quantity": order.PackedQuantity,
+		})
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "订单不存在"})
+		case errors.Is(err, errPackingCompleted),
+			errors.Is(err, errPackingNoCode),
+			errors.Is(err, errPackingBadState):
+			c.JSON(http.StatusConflict, types.Response{Code: 409, Message: err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
+		}
+		return
+	}
+	c.JSON(http.StatusOK, types.Response{Code: 0, Data: gin.H{"id": id, "code": code, "status": "completed"}})
+}
+
+// isDuplicateKey 识别唯一键冲突，兼容 PostgreSQL 与 SQLite 的报错文本。
+// 只为把"重复单号"映射成 409，不引入数据库驱动特定的错误类型。
+func isDuplicateKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate") ||
+		strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "sqlstate 23505") ||
+		strings.Contains(msg, "already exists")
 }
 
 func (h *handler) startPackingOrder(c *gin.Context) {
@@ -167,13 +336,13 @@ func (h *handler) listPallets(c *gin.Context) {
 }
 
 type completePackingReq struct {
-	PalletCode     string   `json:"pallet_code" binding:"required"`
-	LotID          int64    `json:"lot_id" binding:"required"`
-	GradeCode      string   `json:"grade_code" binding:"required"`
-	BobbinCount    int      `json:"bobbin_count" binding:"required,min=1"`
-	Layers         int      `json:"layers" binding:"required,min=1"`
-	TotalWeight    float64  `json:"total_weight"`
-	PackingOrderID *int64   `json:"packing_order_id"`
+	PalletCode     string  `json:"pallet_code" binding:"required"`
+	LotID          int64   `json:"lot_id" binding:"required"`
+	GradeCode      string  `json:"grade_code" binding:"required"`
+	BobbinCount    int     `json:"bobbin_count" binding:"required,min=1"`
+	Layers         int     `json:"layers" binding:"required,min=1"`
+	TotalWeight    float64 `json:"total_weight"`
+	PackingOrderID *int64  `json:"packing_order_id"`
 }
 
 // completePacking 在边端落一垛。
@@ -192,56 +361,94 @@ func (h *handler) completePacking(c *gin.Context) {
 
 	var pallet model.Pallet
 	err := h.db.Transaction(func(tx *gorm.DB) error {
+		// 批次编码是跨端业务键：中心只按它认批次，不收边端自增 id。
+		var lot model.Lot
+		if err := tx.Select("id", "code").First(&lot, req.LotID).Error; err != nil {
+			return err
+		}
+
+		// 归属包装单同样只发编码。包装单可以是边端新建的，
+		// 其自增 id 与中心不同域，直接发 id 会把垛挂到中心别的单上。
+		orderCode := ""
+		if req.PackingOrderID != nil && *req.PackingOrderID > 0 {
+			var order model.PackingOrder
+			if err := tx.Select("id", "code").First(&order, *req.PackingOrderID).Error; err != nil {
+				return err
+			}
+			if order.Code != nil {
+				orderCode = strings.TrimSpace(*order.Code)
+			}
+		}
+
 		var existing model.Pallet
 		if err := tx.Where("code = ?", req.PalletCode).First(&existing).Error; err == nil {
 			pallet = existing
-			return nil
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
-		}
-
-		weight := &req.TotalWeight
-		if req.TotalWeight == 0 {
-			weight = nil
-		}
-		pallet = model.Pallet{
-			Code:           req.PalletCode,
-			LotID:          req.LotID,
-			GradeCode:      req.GradeCode,
-			Layers:         req.Layers,
-			BobbinCount:    req.BobbinCount,
-			TotalWeight:    weight,
-			PackingOrderID: req.PackingOrderID,
-			Status:         "created",
-			CreatedAt:      time.Now(),
-		}
-		if err := tx.Create(&pallet).Error; err != nil {
-			return err
-		}
-
-		if req.PackingOrderID != nil {
-			if err := tx.Model(&model.PackingOrder{}).Where("id = ?", *req.PackingOrderID).
-				Update("packed_quantity",
-					gorm.Expr("packed_quantity + ?", req.BobbinCount)).Error; err != nil {
+		} else {
+			weight := &req.TotalWeight
+			if req.TotalWeight == 0 {
+				weight = nil
+			}
+			pallet = model.Pallet{
+				Code:           req.PalletCode,
+				LotID:          req.LotID,
+				GradeCode:      req.GradeCode,
+				Layers:         req.Layers,
+				BobbinCount:    req.BobbinCount,
+				TotalWeight:    weight,
+				PackingOrderID: req.PackingOrderID,
+				Status:         "created",
+				CreatedAt:      time.Now(),
+			}
+			if err := tx.Create(&pallet).Error; err != nil {
 				return err
 			}
 
-			var order model.PackingOrder
-			if err := tx.First(&order, *req.PackingOrderID).Error; err != nil {
-				return err
-			}
-			if order.Status != "completed" && order.PackedQuantity >= order.TargetQuantity {
-				now := time.Now()
-				return tx.Model(&model.PackingOrder{}).Where("id = ?", order.ID).Updates(map[string]any{
-					"status":       "completed",
-					"completed_at": now,
-				}).Error
+			if req.PackingOrderID != nil {
+				if err := tx.Model(&model.PackingOrder{}).Where("id = ?", *req.PackingOrderID).
+					Update("packed_quantity",
+						gorm.Expr("packed_quantity + ?", req.BobbinCount)).Error; err != nil {
+					return err
+				}
+
+				var order model.PackingOrder
+				if err := tx.First(&order, *req.PackingOrderID).Error; err != nil {
+					return err
+				}
+				if order.Status != "completed" && order.PackedQuantity >= order.TargetQuantity {
+					now := time.Now()
+					if err := tx.Model(&model.PackingOrder{}).Where("id = ?", order.ID).Updates(map[string]any{
+						"status":       "completed",
+						"completed_at": now,
+					}).Error; err != nil {
+						return err
+					}
+				}
 			}
 		}
-		return nil
+
+		// 本地落库与上行必须同事务：现场看到"这垛记上了"，
+		// 中心迟早也要收到；任何一半成功都会让两端长期不一致。
+		// 手工补录与 PLC 出垛最终都用同一个落垛函数，这里只负责把事实送出去。
+		return outbox.Enqueue(tx, h.edgeID, outbox.EventPalletComplete, req.PalletCode, 0, map[string]any{
+			"pallet_code":        req.PalletCode,
+			"lot_code":           lot.Code,
+			"grade_code":         req.GradeCode,
+			"bobbin_count":       req.BobbinCount,
+			"layers":             req.Layers,
+			"total_weight":       req.TotalWeight,
+			"packing_order_code": orderCode,
+		})
 	})
 
 	if err != nil {
+		// 批次/包装单不存在是调用方可修正的输入问题，不该报 500
+		// 让现场以为服务坏了。
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, types.Response{Code: 404, Message: "批次或包装单不存在"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return
 	}

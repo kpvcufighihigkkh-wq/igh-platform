@@ -109,11 +109,13 @@
               <span>批次</span>
               <span>托盘</span>
               <span>时间</span>
+              <span>操作</span>
             </div>
             <div class="hist-body">
               <div v-for="o in histOrders" :key="o.id" class="hist-row hist-item">
                 <span class="cell-order">
-                  <span class="mono">#{{ o.id }}</span>
+                  <!-- 业务单号是两端对齐的唯一键；存量单没有编码时回退到本地 id -->
+                  <span class="mono ellipsis" :title="o.code || `#${o.id}`">{{ o.code || `#${o.id}` }}</span>
                   <!-- 进度是真实字段 packed_quantity/target_quantity，不另设列以省横向空间 -->
                   <span class="muted progress">{{ o.packed_quantity }}/{{ o.target_quantity }}</span>
                 </span>
@@ -123,6 +125,15 @@
                 <span class="mono ellipsis">{{ lotLabel(o.lot_id) }}</span>
                 <span class="mono ellipsis" :title="palletLabel(o.id)">{{ palletLabel(o.id) }}</span>
                 <span class="muted" :title="fullTime(o)">{{ shortTime(o.created_at) }}</span>
+                <span class="op-cell">
+                  <!-- 中心托管页没有边端完成接口（edgeApiUnavailable 时 404），不渲染按钮 -->
+                  <button
+                    v-if="o.status === 'in_progress' && !edgeApiUnavailable"
+                    class="btn-done"
+                    :disabled="completing === o.id"
+                    @click="completeOrder(o)"
+                  >完成</button>
+                </span>
               </div>
               <div v-if="histError" class="empty-hint err">{{ histError }}</div>
               <div v-else-if="!histOrders.length" class="empty-hint">暂无打包记录</div>
@@ -220,6 +231,8 @@ const histTotal = ref(0)
 const histPage = ref(1)
 const histStatus = ref<string>('')
 const histError = ref('')
+// 正在提交完成的订单 id：按钮防连点，避免一次点击发两条完成
+const completing = ref<number | null>(null)
 // 全部批次：历史单可能挂在已结束的批次上，只用 active 批次查不到编码
 const allLots = ref<any[]>([])
 
@@ -320,6 +333,24 @@ async function loadAllLots() {
 function onHistStatusChange() {
   histPage.value = 1
   loadHistory()
+}
+
+// completeOrder 人工结束进行中的打包单。
+// 完成后边端会在业务事务内入队 complete op，联网后自动同步到中心；
+// 这里只负责触发本地动作并刷新列表，不假装已同步。
+async function completeOrder(o: any) {
+  if (completing.value !== null) return
+  completing.value = o.id
+  try {
+    await http.put(`/packing-orders/${o.id}/complete`)
+    message.success(`订单 ${o.code || '#' + o.id} 已完成`)
+    await load()
+    if (histPage.value !== 1) await loadHistory()
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '完成失败')
+  } finally {
+    completing.value = null
+  }
 }
 
 function gotoPage(p: number) {
@@ -604,7 +635,7 @@ onUnmounted(() => { clearInterval(timer); clearInterval(plcTimer) })
 
 .hist-table { flex:1; display:flex; flex-direction:column; min-height:0; }
 /* 列宽按工位屏常见 1366/1024 两种宽度收缩；批次与托盘是可变长文本，给可省略的 fr 列 */
-.hist-row { display:grid; grid-template-columns:104px 96px minmax(0,1fr) minmax(0,1.25fr) 130px;
+.hist-row { display:grid; grid-template-columns:104px 90px minmax(0,1fr) minmax(0,1.1fr) 120px 76px;
   align-items:center; gap:12px; padding:6px 8px; font-size:15px; }
 .hist-thead { flex-shrink:0; border-bottom:1px solid var(--line-soft); font-size:12px; letter-spacing:.04em; color:var(--steel-light); }
 .hist-body { flex:1; overflow-y:auto; min-height:0; }
@@ -612,6 +643,13 @@ onUnmounted(() => { clearInterval(timer); clearInterval(plcTimer) })
 .cell-order { display:flex; align-items:baseline; gap:8px; min-width:0; }
 .cell-order .progress { font-size:12px; font-variant-numeric:tabular-nums; }
 .ellipsis { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+/* 完成按钮按工位触摸尺寸收窄：只占一列，但高度仍够戴手套点击 */
+.op-cell { display:flex; justify-content:flex-end; }
+.btn-done { height:34px; min-width:60px; padding:0 12px; border:1px solid var(--igh-red); border-radius:2px;
+  background:var(--plate); color:var(--igh-red); font-size:14px; font-weight:600; cursor:pointer; }
+.btn-done:hover:not(:disabled) { background:var(--igh-red); color:#fff; }
+.btn-done:disabled { border-color:var(--line); color:var(--line); cursor:not-allowed; }
 
 .pager { display:flex; align-items:center; gap:8px; flex-shrink:0; }
 /* 翻页按钮按触摸尺寸做（44px 高），戴手套也能稳定点击 */

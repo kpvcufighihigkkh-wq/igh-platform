@@ -1,0 +1,399 @@
+package packaging
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/igh-platform/igh-platform/internal/edge/outbox"
+	"github.com/igh-platform/igh-platform/internal/shared/model"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+func newPackingOrderTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := fmt.Sprintf("file:packing_order_%s?mode=memory&cache=shared", t.Name())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.Close() })
+
+	if err := db.AutoMigrate(&model.Lot{}, &model.PackingOrder{}, &model.Pallet{}, &outbox.Op{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return db
+}
+
+func packingOrderRouter(db *gorm.DB, edgeID string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	h := &handler{db: db, edgeID: edgeID}
+	r := gin.New()
+	r.POST("/packing-orders", h.createPackingOrder)
+	r.PUT("/packing-orders/:id/complete", h.completePackingOrder)
+	return r
+}
+
+func doJSON(t *testing.T, r *gin.Engine, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var raw []byte
+	if body != nil {
+		raw, _ = json.Marshal(body)
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+type packingOrderResp struct {
+	Code int `json:"code"`
+	Data struct {
+		ID     int64   `json:"id"`
+		Code   *string `json:"code"`
+		Status string  `json:"status"`
+	} `json:"data"`
+}
+
+func decodePackingOrder(t *testing.T, w *httptest.ResponseRecorder) packingOrderResp {
+	t.Helper()
+	var resp packingOrderResp
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败：%v，body = %s", err, w.Body.String())
+	}
+	return resp
+}
+
+func countOps(t *testing.T, db *gorm.DB, eventType string) int64 {
+	t.Helper()
+	var n int64
+	if err := db.Model(&outbox.Op{}).Where("event_type = ?", eventType).Count(&n).Error; err != nil {
+		t.Fatalf("count ops: %v", err)
+	}
+	return n
+}
+
+// 建单必须与 outbox 入队同事务：现场看到"单已建"而中心永远收不到，
+// 或中心收到一张本地不存在的单，都是不可接受的中间态。
+func TestCreatePackingOrder_WritesOrderAndOutbox(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-1", Status: "active"}
+	db.Create(&lot)
+	r := packingOrderRouter(db, "edge-pk-01")
+
+	w := doJSON(t, r, http.MethodPost, "/packing-orders", map[string]any{
+		"lot_id": lot.ID, "grade_code": "AA", "target_quantity": 48,
+		"palletizer_id": 13, "code": "PK-edge-pk-01-261130-0001",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	resp := decodePackingOrder(t, w)
+	if resp.Data.Code == nil || *resp.Data.Code != "PK-edge-pk-01-261130-0001" {
+		t.Fatalf("code = %v", resp.Data.Code)
+	}
+	if resp.Data.Status != "pending" {
+		t.Fatalf("status = %q", resp.Data.Status)
+	}
+
+	var order model.PackingOrder
+	if err := db.Where("code = ?", "PK-edge-pk-01-261130-0001").First(&order).Error; err != nil {
+		t.Fatalf("订单未落库: %v", err)
+	}
+	if order.LotID != lot.ID || order.GradeCode != "AA" || order.TargetQuantity != 48 || order.PalletizerID != 13 {
+		t.Fatalf("订单字段 = %+v", order)
+	}
+	if order.PackedQuantity != 0 {
+		t.Fatalf("packed_quantity = %d, want 0", order.PackedQuantity)
+	}
+
+	var ops []outbox.Op
+	db.Find(&ops)
+	if len(ops) != 1 {
+		t.Fatalf("outbox 行数 = %d, want 1", len(ops))
+	}
+	op := ops[0]
+	if op.EventType != outbox.EventPackingOrderCreate || op.BizKey != *resp.Data.Code ||
+		op.BizRev != 0 || op.Status != outbox.StatusPending {
+		t.Fatalf("outbox op = %+v", op)
+	}
+
+	var payload struct {
+		Code           string `json:"code"`
+		LotCode        string `json:"lot_code"`
+		GradeCode      string `json:"grade_code"`
+		PalletizerID   int64  `json:"palletizer_id"`
+		TargetQuantity int    `json:"target_quantity"`
+		CreatedAt      string `json:"created_at"`
+		Status         string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	if payload.Code != *resp.Data.Code || payload.LotCode != "LOT-PK-1" ||
+		payload.GradeCode != "AA" || payload.PalletizerID != 13 ||
+		payload.TargetQuantity != 48 || payload.Status != "pending" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	if _, err := time.Parse(time.RFC3339, payload.CreatedAt); err != nil {
+		t.Fatalf("created_at 不是 RFC3339: %q", payload.CreatedAt)
+	}
+}
+
+// 未给编码时边端本地生成，且同一天连续建单不能重号。
+func TestCreatePackingOrder_GeneratesCode(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-2", Status: "active"}
+	db.Create(&lot)
+	r := packingOrderRouter(db, "edge-pk-02")
+
+	var codes []string
+	for i := 0; i < 2; i++ {
+		w := doJSON(t, r, http.MethodPost, "/packing-orders", map[string]any{
+			"lot_id": lot.ID, "grade_code": "A", "target_quantity": 24,
+		})
+		if w.Code != http.StatusCreated {
+			t.Fatalf("第 %d 次 status = %d, body = %s", i+1, w.Code, w.Body.String())
+		}
+		resp := decodePackingOrder(t, w)
+		if resp.Data.Code == nil || !strings.HasPrefix(*resp.Data.Code, "PK-edge-pk-02-") {
+			t.Fatalf("第 %d 次 code = %v", i+1, resp.Data.Code)
+		}
+		codes = append(codes, *resp.Data.Code)
+	}
+	if codes[0] == codes[1] {
+		t.Fatalf("连续建单生成了相同编码 %q", codes[0])
+	}
+}
+
+// 重复编码必须整体回滚：订单与 outbox 都不能留下半条。
+func TestCreatePackingOrder_DuplicateCodeRollsBack(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-3", Status: "active"}
+	db.Create(&lot)
+	r := packingOrderRouter(db, "edge-pk-03")
+
+	body := map[string]any{
+		"lot_id": lot.ID, "grade_code": "AA", "target_quantity": 48,
+		"code": "PK-edge-pk-03-261130-0001",
+	}
+	if w := doJSON(t, r, http.MethodPost, "/packing-orders", body); w.Code != http.StatusCreated {
+		t.Fatalf("首次建单 status = %d, body = %s", w.Code, w.Body.String())
+	}
+	w := doJSON(t, r, http.MethodPost, "/packing-orders", body)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("重复建单 status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+
+	var orders int64
+	db.Model(&model.PackingOrder{}).Count(&orders)
+	if orders != 1 {
+		t.Fatalf("订单行数 = %d, want 1", orders)
+	}
+	if n := countOps(t, db, outbox.EventPackingOrderCreate); n != 1 {
+		t.Fatalf("create op 行数 = %d, want 1（重复尝试不得留 op）", n)
+	}
+}
+
+func TestCreatePackingOrder_RejectsUnknownLot(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	r := packingOrderRouter(db, "edge-pk-04")
+
+	w := doJSON(t, r, http.MethodPost, "/packing-orders", map[string]any{
+		"lot_id": 9999, "grade_code": "A", "target_quantity": 10,
+	})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404, body = %s", w.Code, w.Body.String())
+	}
+	var orders int64
+	db.Model(&model.PackingOrder{}).Count(&orders)
+	if orders != 0 {
+		t.Fatalf("订单行数 = %d, want 0", orders)
+	}
+	if n := countOps(t, db, outbox.EventPackingOrderCreate); n != 0 {
+		t.Fatalf("create op 行数 = %d, want 0", n)
+	}
+}
+
+func TestCreatePackingOrder_RejectsZeroTarget(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-5", Status: "active"}
+	db.Create(&lot)
+	r := packingOrderRouter(db, "edge-pk-05")
+
+	w := doJSON(t, r, http.MethodPost, "/packing-orders", map[string]any{
+		"lot_id": lot.ID, "grade_code": "A", "target_quantity": 0,
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body = %s", w.Code, w.Body.String())
+	}
+	var orders int64
+	db.Model(&model.PackingOrder{}).Count(&orders)
+	if orders != 0 {
+		t.Fatalf("订单行数 = %d, want 0", orders)
+	}
+}
+
+// 完成动作：本地置 completed + completed_at，同事务入队 complete；
+// 重复点击返回 409 且不新增 op。
+func TestCompletePackingOrder_MarksCompletedAndEnqueues(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-6", Status: "active"}
+	db.Create(&lot)
+	r := packingOrderRouter(db, "edge-pk-06")
+
+	w := doJSON(t, r, http.MethodPost, "/packing-orders", map[string]any{
+		"lot_id": lot.ID, "grade_code": "AA", "target_quantity": 48,
+		"code": "PK-edge-pk-06-261130-0001",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("建单 status = %d, body = %s", w.Code, w.Body.String())
+	}
+	created := decodePackingOrder(t, w)
+
+	w = doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/complete", created.Data.ID), nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("完成 status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var order model.PackingOrder
+	db.First(&order, created.Data.ID)
+	if order.Status != "completed" || order.CompletedAt == nil {
+		t.Fatalf("order = %+v", order)
+	}
+
+	var completeOp outbox.Op
+	if err := db.Where("event_type = ?", outbox.EventPackingOrderComplete).First(&completeOp).Error; err != nil {
+		t.Fatalf("complete op 未入队: %v", err)
+	}
+	if completeOp.BizKey != "PK-edge-pk-06-261130-0001" || completeOp.BizRev != 1 {
+		t.Fatalf("complete op = %+v", completeOp)
+	}
+	var payload struct {
+		Code        string `json:"code"`
+		CompletedAt string `json:"completed_at"`
+		Status      string `json:"status"`
+	}
+	json.Unmarshal([]byte(completeOp.Payload), &payload)
+	if payload.Code != completeOp.BizKey || payload.Status != "completed" {
+		t.Fatalf("complete payload = %+v", payload)
+	}
+	if _, err := time.Parse(time.RFC3339, payload.CompletedAt); err != nil {
+		t.Fatalf("completed_at 不是 RFC3339: %q", payload.CompletedAt)
+	}
+
+	// 重复点击：409，且不新增 op。
+	w = doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/complete", created.Data.ID), nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("重复完成 status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+	if n := countOps(t, db, outbox.EventPackingOrderComplete); n != 1 {
+		t.Fatalf("complete op 行数 = %d, want 1", n)
+	}
+}
+
+// 存量单没有业务编码：完成动作无法生成上行键，必须明确拒绝，
+// 而不是发一条中心无法识别的空 code 操作。
+func TestCompletePackingOrder_RejectsMissingCode(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PK-7", Status: "active"}
+	db.Create(&lot)
+	legacy := model.PackingOrder{LotID: lot.ID, GradeCode: "A", TargetQuantity: 10, Status: "in_progress"}
+	db.Create(&legacy)
+	r := packingOrderRouter(db, "edge-pk-07")
+
+	w := doJSON(t, r, http.MethodPut, fmt.Sprintf("/packing-orders/%d/complete", legacy.ID), nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409, body = %s", w.Code, w.Body.String())
+	}
+	var order model.PackingOrder
+	db.First(&order, legacy.ID)
+	if order.Status != "in_progress" {
+		t.Fatalf("存量单状态被改动: %q", order.Status)
+	}
+	if n := countOps(t, db, outbox.EventPackingOrderComplete); n != 0 {
+		t.Fatalf("complete op 行数 = %d, want 0", n)
+	}
+}
+
+func palletRouter(db *gorm.DB, edgeID string) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	h := &handler{db: db, edgeID: edgeID}
+	r := gin.New()
+	r.POST("/pallets/complete", h.completePacking)
+	return r
+}
+
+// 手工补录一垛必须同事务上行：中心只按业务编码认包装单，
+// 边端自增 id 不能直接发过去（两端 id 域不同），
+// 否则中心要么挂错单，要么永远不知道这垛归属哪张包装单。
+func TestCompletePacking_EnqueuesPalletWithOrderCode(t *testing.T) {
+	db := newPackingOrderTestDB(t)
+	lot := model.Lot{Code: "LOT-PLT-1", Status: "active"}
+	db.Create(&lot)
+	code := "PK-edge-plt-01-261130-0001"
+	order := model.PackingOrder{Code: &code, LotID: lot.ID, GradeCode: "AA",
+		TargetQuantity: 48, Status: "in_progress"}
+	db.Create(&order)
+	r := palletRouter(db, "edge-plt-01")
+
+	w := doJSON(t, r, http.MethodPost, "/pallets/complete", map[string]any{
+		"pallet_code": "PLT-1", "lot_id": lot.ID, "grade_code": "AA",
+		"bobbin_count": 12, "layers": 3, "total_weight": 37.5,
+		"packing_order_id": order.ID,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	var op outbox.Op
+	if err := db.Where("event_type = ?", outbox.EventPalletComplete).First(&op).Error; err != nil {
+		t.Fatalf("未写 pallet.complete op: %v", err)
+	}
+	if op.BizKey != "PLT-1" || op.BizRev != 0 {
+		t.Fatalf("op biz = %q rev=%d", op.BizKey, op.BizRev)
+	}
+	var payload struct {
+		PalletCode string  `json:"pallet_code"`
+		LotCode    string  `json:"lot_code"`
+		OrderCode  string  `json:"packing_order_code"`
+		Bobbin     int     `json:"bobbin_count"`
+		Weight     float64 `json:"total_weight"`
+	}
+	if err := json.Unmarshal([]byte(op.Payload), &payload); err != nil {
+		t.Fatalf("payload 解析失败: %v", err)
+	}
+	if payload.PalletCode != "PLT-1" || payload.LotCode != "LOT-PLT-1" ||
+		payload.OrderCode != code || payload.Bobbin != 12 || payload.Weight != 37.5 {
+		t.Fatalf("payload = %+v", payload)
+	}
+
+	// 本地进度同步累加，且重复提交不重复入队、不重复累加。
+	if w := doJSON(t, r, http.MethodPost, "/pallets/complete", map[string]any{
+		"pallet_code": "PLT-1", "lot_id": lot.ID, "grade_code": "AA",
+		"bobbin_count": 12, "layers": 3, "packing_order_id": order.ID,
+	}); w.Code != http.StatusCreated {
+		t.Fatalf("幂等重放 status = %d", w.Code)
+	}
+	var reloaded model.PackingOrder
+	db.First(&reloaded, order.ID)
+	if reloaded.PackedQuantity != 12 {
+		t.Fatalf("packed_quantity = %d, want 12（重放不得二次累加）", reloaded.PackedQuantity)
+	}
+	if n := countOps(t, db, outbox.EventPalletComplete); n != 1 {
+		t.Fatalf("pallet.complete op 行数 = %d, want 1", n)
+	}
+}

@@ -18,6 +18,17 @@ const (
 	EventTrolleyLoad  = "trolley.load"
 	EventWarehouseIn  = "warehouse.in"
 	EventWarehouseOut = "warehouse.out"
+
+	// 包装单建单 / 完成。与中心 EdgeOpService 的解析分支一一对应：
+	// create 的 biz_key=订单编码、rev=0，complete 的 biz_key=同一编码、rev=1。
+	// 同一编码的两种事实靠 rev 落到不同 op_key，互不覆盖。
+	EventPackingOrderCreate   = "packing_order.create"
+	EventPackingOrderComplete = "packing_order.complete"
+
+	// 手工补录一垛。PLC 出垛走事件通道（packing_complete），
+	// 包装工位页面手工完成走这里：两条入口都要让中心拿到"这垛归属哪张单"，
+	// 否则中心只能看到一张永远 0 进度的包装单。
+	EventPalletComplete = "pallet.complete"
 )
 
 // 行状态。

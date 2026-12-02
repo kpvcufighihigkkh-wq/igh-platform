@@ -115,7 +115,12 @@ func (p *Plugin) Models() []any {
 }
 
 func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
-	h := &handler{db: db}
+	// 与其它工位一致：edge.id 从配置注入，建单编码与 op_key 都靠它区分节点。
+	edgeID := ""
+	if p.cfg != nil {
+		edgeID = p.cfg.Edge.ID
+	}
+	h := &handler{db: db, edgeID: edgeID}
 
 	rg.GET("/picking-orders", h.listPickingOrders)
 	rg.POST("/picking-orders", h.createPickingOrder)
@@ -125,6 +130,7 @@ func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
 	rg.GET("/packing-orders", h.listPackingOrders)
 	rg.POST("/packing-orders", h.createPackingOrder)
 	rg.PUT("/packing-orders/:id/start", h.startPackingOrder)
+	rg.PUT("/packing-orders/:id/complete", h.completePackingOrder)
 
 	rg.GET("/pallets", h.listPallets)
 	rg.POST("/pallets/complete", h.completePacking)

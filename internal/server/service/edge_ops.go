@@ -197,6 +197,12 @@ func (s *EdgeOpService) apply(tx *gorm.DB, edgeID string, in OpsInput) applyOutc
 		return s.applyWarehouseIn(tx, in)
 	case "warehouse.out":
 		return s.applyWarehouseOut(tx, in)
+	case "packing_order.create":
+		return s.applyPackingOrderCreate(tx, in)
+	case "packing_order.complete":
+		return s.applyPackingOrderComplete(tx, in)
+	case "pallet.complete":
+		return s.applyPalletComplete(tx, in)
 	default:
 		return deadOutcome("unknown event_type: " + in.EventType)
 	}
@@ -564,4 +570,228 @@ func resolveOccupant(tx *gorm.DB, typ, code string) (int64, *applyOutcome) {
 		out := deadOutcome("unknown occupant_type: " + typ)
 		return 0, &out
 	}
+}
+
+// --- 包装单 ---
+
+// applyPackingOrderCreate 按业务编码幂等落一张包装单。
+//
+// 跨端只认 code + lot_code 这类业务键，绝不收边端自增 id：
+// 两端 id 不同域，传过来只能写错关联。批次主数据没到中心时 retryable，
+// 不猜批次——猜错会把订单挂到别的批号上，追溯时无法发现。
+func (s *EdgeOpService) applyPackingOrderCreate(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		Code           string `json:"code"`
+		LotCode        string `json:"lot_code"`
+		GradeCode      string `json:"grade_code"`
+		PalletizerID   int64  `json:"palletizer_id"`
+		TargetQuantity int    `json:"target_quantity"`
+		CreatedAt      string `json:"created_at"`
+		Status         string `json:"status"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	code := strings.TrimSpace(p.Code)
+	lotCode := strings.TrimSpace(p.LotCode)
+	if code == "" || lotCode == "" || p.TargetQuantity < 1 {
+		return deadOutcome("code/lot_code/target_quantity required")
+	}
+
+	var lot model.Lot
+	if err := tx.Where("code = ?", lotCode).First(&lot).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return retryableOutcome("lot not found: " + lotCode)
+		}
+		return retryableOutcome(err.Error())
+	}
+
+	// 按 code 先查重：同一单号的建单事实只允许存在一次。
+	var existing model.PackingOrder
+	err := tx.Where("code = ?", code).First(&existing).Error
+	if err == nil {
+		if existing.LotID != lot.ID || existing.GradeCode != p.GradeCode ||
+			existing.TargetQuantity != p.TargetQuantity {
+			return conflictOutcome(fmt.Sprintf(
+				"packing order %s already exists with different lot/grade/target", code))
+		}
+		return appliedOutcome(map[string]any{"packing_order_id": existing.ID, "code": code})
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return retryableOutcome(err.Error())
+	}
+
+	createdAt := time.Now()
+	if p.CreatedAt != "" {
+		ts, err := time.Parse(time.RFC3339, p.CreatedAt)
+		if err != nil {
+			return deadOutcome("invalid created_at: " + p.CreatedAt)
+		}
+		createdAt = ts
+	}
+
+	order := model.PackingOrder{
+		Code:           &code,
+		LotID:          lot.ID,
+		GradeCode:      p.GradeCode,
+		PalletizerID:   p.PalletizerID,
+		TargetQuantity: p.TargetQuantity,
+		PackedQuantity: 0,
+		// 建单只落 pending：建完即完成是两次事实，必须走 complete 分支。
+		Status:    "pending",
+		CreatedAt: createdAt,
+	}
+	if err := tx.Create(&order).Error; err != nil {
+		if isDuplicateKey(err) {
+			// 并发下另一条同 code 的 op 先插入：回滚重试，届时走"已存在"比较字段。
+			return retryableOutcome("packing order create raced on code " + code)
+		}
+		return retryableOutcome(err.Error())
+	}
+	return appliedOutcome(map[string]any{"packing_order_id": order.ID, "code": code})
+}
+
+// applyPackingOrderComplete 置订单完成。
+//
+// 允许 complete 先于 create 到达（retryable，不写 edge_ops）：
+// 包络顺序由边端 outbox 的 id 顺序保证，但重装/重传后不保证，
+// 以"订单不存在就等"处理，比丢弃更符合至少一次投递的语义。
+func (s *EdgeOpService) applyPackingOrderComplete(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		Code        string `json:"code"`
+		CompletedAt string `json:"completed_at"`
+		Status      string `json:"status"`
+		// PackedQuantity 是边端本地的累计完成数。人工结束时边端知道最终值，
+		// 而中心可能因为历史栈板走的是旧通道而没有累加过。
+		// 用指针区分"没带"与"带了 0"：没带就不动，带了才对齐。
+		PackedQuantity *int `json:"packed_quantity"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	code := strings.TrimSpace(p.Code)
+	if code == "" {
+		return deadOutcome("code required")
+	}
+
+	var order model.PackingOrder
+	if err := tx.Where("code = ?", code).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return retryableOutcome("packing order not found: " + code)
+		}
+		return retryableOutcome(err.Error())
+	}
+	if order.Status == "completed" {
+		// 已完成即事实，重复完成只回放，不覆盖首次完成时间。
+		return appliedOutcome(map[string]any{
+			"packing_order_id": order.ID, "code": code, "status": "completed",
+		})
+	}
+
+	completedAt := time.Now()
+	if p.CompletedAt != "" {
+		ts, err := time.Parse(time.RFC3339, p.CompletedAt)
+		if err != nil {
+			return deadOutcome("invalid completed_at: " + p.CompletedAt)
+		}
+		completedAt = ts
+	}
+	updates := map[string]any{"status": "completed", "completed_at": completedAt}
+	// 只补齐到边端的最终值，不覆盖比它更大的中心计数：
+	// 栈板事件可能先到、把进度累加得更高，那是真实发生的垛数。
+	if p.PackedQuantity != nil && *p.PackedQuantity > order.PackedQuantity {
+		updates["packed_quantity"] = *p.PackedQuantity
+	}
+	if err := tx.Model(&model.PackingOrder{}).Where("id = ?", order.ID).
+		Updates(updates).Error; err != nil {
+		return retryableOutcome(err.Error())
+	}
+	return appliedOutcome(map[string]any{
+		"packing_order_id": order.ID, "code": code, "status": "completed",
+	})
+}
+
+// applyPalletComplete 落一垛来自边端手工补录的栈板。
+//
+// 与 PLC 出垛走同一个落垛函数（processPackingCompleteTx），
+// 只是入口不同：PLC 走事件通道，手工走 op 通道。
+// 归属包装单用**业务编码**而不是边端自增 id——两端 id 不同域，
+// 直接拿边端 id 只会把栈板挂到中心别的单上，而且无法发现。
+func (s *EdgeOpService) applyPalletComplete(tx *gorm.DB, in OpsInput) applyOutcome {
+	var p struct {
+		PalletCode  string  `json:"pallet_code"`
+		LotCode     string  `json:"lot_code"`
+		GradeCode   string  `json:"grade_code"`
+		BobbinCount int     `json:"bobbin_count"`
+		Layers      int     `json:"layers"`
+		TotalWeight float64 `json:"total_weight"`
+		OrderCode   string  `json:"packing_order_code"`
+		Palletizer  int64   `json:"palletizer_id"`
+		ProductDate string  `json:"product_date"`
+		DailyID     int     `json:"daily_id"`
+	}
+	if err := json.Unmarshal(in.Payload, &p); err != nil {
+		return deadOutcome("invalid payload: " + err.Error())
+	}
+	palletCode := strings.TrimSpace(p.PalletCode)
+	lotCode := strings.TrimSpace(p.LotCode)
+	if palletCode == "" || lotCode == "" || p.BobbinCount < 1 {
+		return deadOutcome("pallet_code/lot_code/bobbin_count required")
+	}
+
+	var lot model.Lot
+	if err := tx.Where("code = ?", lotCode).First(&lot).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// 批次没到中心就落垛会把 trace 断在这里，等主数据同步后重试。
+			return retryableOutcome("lot not found: " + lotCode)
+		}
+		return retryableOutcome(err.Error())
+	}
+
+	req := PackingCompleteRequest{
+		PalletCode:  palletCode,
+		LotID:       lot.ID,
+		GradeCode:   p.GradeCode,
+		BobbinCount: p.BobbinCount,
+		Layers:      p.Layers,
+		TotalWeight: p.TotalWeight,
+	}
+	if p.Palletizer > 0 {
+		req.PalletizerID = &p.Palletizer
+	}
+	if p.DailyID > 0 {
+		req.DailyID = &p.DailyID
+	}
+	if p.ProductDate != "" {
+		for _, layout := range []string{"2006-01-02", time.RFC3339} {
+			if t, err := time.Parse(layout, p.ProductDate); err == nil {
+				req.ProductDate = &t
+				break
+			}
+		}
+	}
+	if code := strings.TrimSpace(p.OrderCode); code != "" {
+		var order model.PackingOrder
+		if err := tx.Where("code = ?", code).First(&order).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return retryableOutcome(err.Error())
+			}
+			// 归属单还没到中心：先把垛落下（实物已出），只告警。
+			// 进度等订单建好后由后续重复投递或人工补，不因此丢整垛。
+			logger.L.Warnw("pallet complete: 包装单未到中心，按无归属落垛",
+				"pallet_code", palletCode, "packing_order_code", code)
+		} else {
+			id := order.ID
+			req.PackingOrderID = &id
+		}
+	}
+
+	pallet, err := processPackingCompleteTx(tx, req)
+	if err != nil {
+		return retryableOutcome(err.Error())
+	}
+	return appliedOutcome(map[string]any{
+		"pallet_code": pallet.Code, "pallet_id": pallet.ID,
+		"packing_order_id": pallet.PackingOrderID,
+	})
 }

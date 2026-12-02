@@ -247,12 +247,12 @@ func (d *Dispatcher) resolveOrCreateLot(code, yarnType string, at time.Time) (in
 		now = time.Now()
 	}
 	lot = model.Lot{
-		Code:        code,
-		Name:        yarnType,
+		Code:          code,
+		Name:          yarnType,
 		Specification: specFromYarnType(yarnType),
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		Status:      "active",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Status:        "active",
 	}
 	if err := d.db.Create(&lot).Error; err != nil {
 		// 并发下可能被别的协程抢先创建，重查一次
@@ -393,7 +393,7 @@ func (d *Dispatcher) handleVision(event types.EdgeEvent) {
 //	layers            层数
 //	total_weight      总重量（kg，可选）
 //	bobbin_ids        实际上了这垛的丝饼 id 列表（可选，但缺了就没有追溯链）
-//	packing_order_id  归属的包装单（可选）
+//	packing_order_code 归属包装单的业务编码（可选；按编码解析中心 id）
 //	palletizer_id     打包机号（可选，用于补齐栈板主数据）
 //	product_date      生产日期（可选，编码日期段应取它）
 //	daily_id          当天第几垛（可选）
@@ -431,8 +431,19 @@ func (d *Dispatcher) handlePackingComplete(event types.EdgeEvent) {
 	if w, ok := p["total_weight"].(float64); ok {
 		req.TotalWeight = w
 	}
-	if id := int64(intFromPayload(p, "packing_order_id")); id > 0 {
-		req.PackingOrderID = &id
+	// 归属包装单只按业务编码解析：边端自增 id 与中心不同域，
+	// 拿边端 id 直接当中心 id 会把垛挂到中心别的单上，且难以发现。
+	// 编码查不到说明该单还没同步到中心，按无归属落垛并告警
+	// （实体垛已经堆出来了，不能因此丢）。
+	if code := firstString(p, "packing_order_code"); code != "" {
+		var orderID int64
+		if err := d.db.Raw("SELECT id FROM packing_orders WHERE code = ?", code).
+			Scan(&orderID).Error; err != nil || orderID == 0 {
+			logger.L.Warnw("packing complete: 包装单未到中心，按无归属落垛",
+				"pallet_code", palletCode, "packing_order_code", code)
+		} else {
+			req.PackingOrderID = &orderID
+		}
 	}
 	if id := int64(intFromPayload(p, "palletizer_id")); id > 0 {
 		req.PalletizerID = &id
