@@ -88,6 +88,7 @@ const adminRoutes: RouteRecordRaw[] = [
       { path: 'devices', name: 'AdminDevices', component: () => import('../views/management/Devices.vue') },
       { path: 'line-config', name: 'AdminLineConfig', component: () => import('../views/admin/LineConfig.vue') },
       { path: 'site-config', name: 'AdminSiteConfig', component: () => import('../views/admin/SiteConfig.vue') },
+      { path: 'releases', name: 'AdminEdgeReleases', component: () => import('../views/admin/EdgeReleases.vue') },
       { path: 'vehicles', name: 'AdminVehicles', component: () => import('../views/management/Vehicles.vue') },
       { path: 'settings', name: 'AdminSettings', component: () => import('../views/admin/Settings.vue') },
       { path: 'erp', name: 'AdminERP', component: () => import('../views/admin/ERP.vue') },
