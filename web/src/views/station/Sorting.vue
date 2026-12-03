@@ -9,7 +9,10 @@
         </div>
       </div>
       <div class="header-info">
-        <n-tag :type="online ? 'success' : 'error'" size="large" round>
+        <n-tag v-if="edgeApiUnavailable" type="default" size="large" round>
+          中心节点 · 无设备状态
+        </n-tag>
+        <n-tag v-else :type="online ? 'success' : 'error'" size="large" round>
           {{ online ? '在线' : `离线 · 待同步 ${queueDepth} 条` }}
         </n-tag>
         <span class="clock">{{ clock }}</span>
@@ -117,10 +120,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import http from '../../api/http'
+import { isEdgeRuntime } from '../../utils/edge'
 
 const clock = ref('')
 const online = ref(true)
 const queueDepth = ref(0)
+// 中心托管页没有边端专属接口（/edge/sync/status、/edge/plc/values）。
+// 404 只说明"该节点不采集设备数据"，不等于设备离线。
+const edgeApiUnavailable = ref(false)
 
 const scanInput = ref<HTMLInputElement>()
 const scanCode = ref('')
@@ -212,6 +219,13 @@ async function submit() {
 }
 
 async function loadStatus() {
+  // 中心托管页没有 /edge/sync/status：按"中心节点"处理，不轮询也不报错，
+  // 否则每 5 秒一条 404 会把控制台刷满。
+  if (!isEdgeRuntime) {
+    edgeApiUnavailable.value = true
+    online.value = true
+    return
+  }
   try {
     const r: any = await http.get('/edge/sync/status')
     online.value = r.data?.online !== false
@@ -237,6 +251,11 @@ async function load() {
 }
 
 async function loadPlc() {
+  // 中心没有 PLC 采集：不发这条请求，也不把"没有数据"误报成"设备延迟"。
+  if (!isEdgeRuntime) {
+    edgeApiUnavailable.value = true
+    return
+  }
   try {
     const r: any = await http.get('/edge/plc/values')
     plcDelayed.value = false

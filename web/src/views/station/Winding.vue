@@ -146,6 +146,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import http from '../../api/http'
 import { formatTime, tStatus } from '../../utils/status'
+import { isEdgeRuntime } from '../../utils/edge'
 import LoginModal from '../../components/LoginModal.vue'
 
 const clock = ref('')
@@ -279,6 +280,13 @@ function notifyNewDoffings(list: any[]) {
 }
 
 async function loadStatus() {
+  // 中心托管页没有 /edge/sync/status：直接按"中心节点"处理，
+  // 不轮询、不发请求——否则每 2 秒刷一条 404，控制台完全没法看。
+  if (!isEdgeRuntime) {
+    edgeApiUnavailable.value = true
+    online.value = true
+    return
+  }
   try {
     const r: any = await http.get('/edge/sync/status')
     online.value = r.data?.online !== false
@@ -403,6 +411,11 @@ async function loadTrend() {
 
 // 料车 RFID 来自 PLC：页面只读，不提供手输入口。
 async function loadPlc() {
+  // 中心没有 PLC 采集：不发这条请求，也不把"没有数据"误报成"设备延迟"。
+  if (!isEdgeRuntime) {
+    edgeApiUnavailable.value = true
+    return
+  }
   try {
     const r: any = await http.get('/edge/plc/values')
     plcDelayed.value = false

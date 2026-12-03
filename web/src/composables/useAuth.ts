@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import http from '../api/http'
+import { isEdgeRuntime } from '../utils/edge'
 
 const token = ref(localStorage.getItem('token') || '')
 const showLogin = ref(false)
@@ -9,7 +10,7 @@ let pendingAction: (() => void) | null = null
 // 边端二进制会注入 window.__IGH_EDGE__，且边端 API 本身不鉴权、也没有
 // /api/v1/auth/login。若仍按中心逻辑弹登录框，现场手动入库/出库与补打
 // 标签会被永久挡住（登录请求在边端固定 404，永远登不上）。
-const isEdge = typeof window !== 'undefined' && !!(window as unknown as { __IGH_EDGE__?: unknown }).__IGH_EDGE__
+const isEdge = isEdgeRuntime
 
 export function useAuth() {
   function isLoggedIn() { return !!token.value }

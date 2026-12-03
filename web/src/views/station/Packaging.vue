@@ -219,6 +219,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import http from '../../api/http'
 import { tStatus, formatTime } from '../../utils/status'
+import { isEdgeRuntime } from '../../utils/edge'
 import { useAuth } from '../../composables/useAuth'
 import { useMessage } from 'naive-ui'
 import LoginModal from '../../components/LoginModal.vue'
@@ -583,6 +584,12 @@ async function doCreateOrder() {
 }
 
 async function loadStatus() {
+  // 中心托管页没有 /edge/sync/status：按"中心节点"处理，不轮询也不报错。
+  if (!isEdgeRuntime) {
+    edgeApiUnavailable.value = true
+    online.value = true
+    return
+  }
   try {
     const r: any = await http.get('/edge/sync/status')
     online.value = r.data?.online !== false
@@ -598,6 +605,8 @@ async function loadStatus() {
 }
 
 async function loadLayout() {
+  // 中心没有 /edge/config：不请求，保持默认垛型提示（不误报"未配置"）。
+  if (!isEdgeRuntime) return
   try {
     const r: any = await http.get('/edge/config')
     const doc = r.data?.applied
@@ -650,6 +659,11 @@ async function load() {
 }
 
 async function loadPlc() {
+  // 中心没有 PLC 采集：不发这条请求，也不把"没有数据"误报成"设备延迟"。
+  if (!isEdgeRuntime) {
+    edgeApiUnavailable.value = true
+    return
+  }
   try {
     const r: any = await http.get('/edge/plc/values')
     plcDelayed.value = false
