@@ -70,11 +70,15 @@ type EdgeNode struct {
 	Status        string     `gorm:"size:16;default:offline" json:"status"`
 	LastHeartbeat *time.Time `json:"last_heartbeat,omitempty"`
 	Version       string     `gorm:"size:32" json:"version,omitempty"`
-	TargetVersion string     `gorm:"size:32" json:"target_version,omitempty"`
-	QueueDepth    int        `json:"queue_depth"`
-	UptimeSec     int64      `json:"uptime_sec"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	// ConfigVersion 是边端最近一次心跳上报的**已生效**现场配置版本。
+	// 中心保存的版本可能更大（已下发未应用），两者分开显示，现场才知道
+	// 配置到底生效了没有——只看中心版本会把"已下发"误当成"已生效"。
+	ConfigVersion string    `gorm:"size:32" json:"config_version,omitempty"`
+	TargetVersion string    `gorm:"size:32" json:"target_version,omitempty"`
+	QueueDepth    int       `json:"queue_depth"`
+	UptimeSec     int64     `json:"uptime_sec"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 type EdgeNodeConfig struct {

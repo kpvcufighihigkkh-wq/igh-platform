@@ -40,13 +40,19 @@ func (s *EdgeService) Heartbeat(req types.HeartbeatRequest, ip string) ([]types.
 	// 心跳状态写失败不阻断本次心跳：状态是最不关键的数据，
 	// 下一次心跳（10 秒后）会重新写。但必须留日志，
 	// 否则"边端一直显示离线"这种问题在现场完全无从排查。
-	if err := s.db.Model(&model.EdgeNode{}).Where("code = ?", req.EdgeID).Updates(map[string]any{
+	updates := map[string]any{
 		"status":         "online",
 		"last_heartbeat": now,
 		"ip_address":     ip,
 		"queue_depth":    req.QueueDepth,
 		"uptime_sec":     req.UptimeSec,
-	}).Error; err != nil {
+	}
+	// 边端上报的是**已生效**版本。只在非空时覆盖：旧版边端不报这一项时，
+	// 不能把中心已知的版本清空（清空后现场会更难判断配置是否生效）。
+	if req.ConfigVersion != "" {
+		updates["config_version"] = req.ConfigVersion
+	}
+	if err := s.db.Model(&model.EdgeNode{}).Where("code = ?", req.EdgeID).Updates(updates).Error; err != nil {
 		logger.L.Warnw("heartbeat: 更新边端状态失败",
 			"edge_id", req.EdgeID, "error", err)
 	}
@@ -95,9 +101,9 @@ func (s *EdgeService) AckCommand(edgeID, commandID, status, message string) erro
 	return s.db.Model(&model.EdgeCommand{}).
 		Where("id = ? AND edge_code = ?", commandID, edgeID).
 		Updates(map[string]any{
-			"status":  status,
+			"status":   status,
 			"acked_at": now,
-			"ack_msg": message,
+			"ack_msg":  message,
 		}).Error
 }
 

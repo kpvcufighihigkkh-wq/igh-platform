@@ -24,7 +24,15 @@
             <span>
               现场配置 · {{ selected.name || selected.code }}
               <n-tag v-if="doc.version" size="small" :bordered="false" style="margin-left:8px">
-                版本 {{ doc.version }}
+                中心版本 {{ doc.version }}
+              </n-tag>
+              <!-- 边端上报的是"已生效"版本：中心版本更大时说明已下发但还没点应用 -->
+              <n-tag v-if="selected.config_version" size="small" type="success" :bordered="false"
+                     style="margin-left:8px">
+                边端已生效 v{{ selected.config_version }}
+              </n-tag>
+              <n-tag v-else size="small" :bordered="false" style="margin-left:8px">
+                边端未上报生效版本
               </n-tag>
             </span>
             <n-space :size="8">
@@ -46,6 +54,12 @@
         <n-alert type="info" :bordered="false" style="margin-bottom:12px">
           保存后配置会随心跳下发到边端，但<b>不会自动生效</b>：需现场人员在边端页面确认应用。
           产线运行中切换点表会改变读取地址，必须人工确认。
+        </n-alert>
+
+        <!-- 边端已生效版本落后于中心版本：说明已下发但还没点应用 -->
+        <n-alert v-if="appliedBehind" type="warning" :bordered="false" style="margin-bottom:12px">
+          边端当前生效 v{{ appliedVersion }}，中心最新 v{{ doc.version }}：
+          需在边端页面点「应用配置」后才会切换点表。
         </n-alert>
 
         <n-form-item label="修改说明" label-placement="left" label-width="76">
@@ -275,6 +289,12 @@ const doc = reactive<any>({
   loading: { capacity: 24, patterns: [] },
   heads: { head_maps: [] },
 })
+
+// 边端通过心跳上报的"已生效"版本。中心版本可能更大（已下发未应用），
+// 两者分开展示，现场才不会把"已下发"当成"已生效"。
+const appliedVersion = computed(() => String(selected.value?.config_version || ''))
+const appliedBehind = computed(() =>
+  !!(doc.version && appliedVersion.value && String(doc.version) !== appliedVersion.value))
 
 onMounted(loadNodes)
 
