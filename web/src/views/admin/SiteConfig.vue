@@ -36,6 +36,8 @@
               </n-tag>
             </span>
             <n-space :size="8">
+              <n-button size="small" @click="openTemplates">从模板导入</n-button>
+              <n-button size="small" @click="openSaveTpl">存为模板</n-button>
               <n-button size="small" @click="validateOnly" :loading="validating">仅校验</n-button>
               <n-button size="small" type="primary" @click="save" :loading="saving">保存并下发</n-button>
             </n-space>
@@ -263,6 +265,47 @@
         </template>
       </n-drawer-content>
     </n-drawer>
+
+    <!-- 从模板导入：把模板内容载入编辑器，由人检查后保存下发 -->
+    <n-modal v-model:show="showTplList" preset="card" title="从配置模板导入" style="width:720px">
+      <n-space align="center" style="margin-bottom:12px">
+        <n-select v-model:value="tplStationType" :options="stationTypeOpts" clearable placeholder="工位类型"
+                  style="width:180px" @update:value="loadTemplates" />
+        <n-button size="small" :loading="tplLoading" @click="loadTemplates">刷新</n-button>
+        <span class="hint">导入只填充编辑器，不会直接下发；保存后仍需边端人工应用。</span>
+      </n-space>
+      <n-data-table :columns="tplCols" :data="templates" size="small" :bordered="false" max-height="420" />
+      <n-empty v-if="!templates.length" description="尚无模板，可先在编辑器里「存为模板」" size="small" style="margin:24px 0" />
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showTplList = false">关闭</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 存为模板：把当前编辑器内容（含 pallets 等本页不编辑的部分）整份保存 -->
+    <n-modal v-model:show="showSaveTpl" preset="card" title="存为配置模板" style="width:520px">
+      <n-form label-placement="left" label-width="90">
+        <n-form-item label="模板名称">
+          <n-input v-model:value="tplForm.name" placeholder="例如 九江 07 线卷绕点表" />
+        </n-form-item>
+        <n-form-item label="工位类型">
+          <n-select v-model:value="tplForm.station_type" :options="stationTypeOpts" />
+        </n-form-item>
+        <n-form-item label="说明">
+          <n-input v-model:value="tplForm.description" type="textarea" :rows="2" placeholder="适用机台/版本，方便下次挑选" />
+        </n-form-item>
+      </n-form>
+      <n-alert type="info" :bordered="false" style="margin-top:8px">
+        保存的是当前编辑器的内容（未保存的修改也会被收录）。模板里不含版本号，导入后由中心重新分配。
+      </n-alert>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showSaveTpl = false">取消</n-button>
+          <n-button type="primary" :loading="tplSaving" @click="saveTpl">保存模板</n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -653,6 +696,138 @@ async function save() {
     problems.value = body?.data?.problems || [body?.message || e?.message || String(e)]
   } finally {
     saving.value = false
+  }
+}
+
+// ---- 配置模板 ----
+// 模板只是"填写起点"：导入后仍需人工检查再保存下发，
+// 与现场配置本身"保存 ≠ 生效、边端人工应用"的语义保持一致。
+const showTplList = ref(false)
+const showSaveTpl = ref(false)
+const tplLoading = ref(false)
+const tplSaving = ref(false)
+const templates = ref<any[]>([])
+const tplStationType = ref<string | null>(null)
+const tplForm = reactive({ name: '', station_type: 'winding', description: '' })
+
+const stationTypeOpts = [
+  { label: '卷绕', value: 'winding' },
+  { label: '外检', value: 'sorting' },
+  { label: '包装', value: 'packaging' },
+  { label: '仓储', value: 'warehouse' },
+]
+
+function fmtTime(s?: string) {
+  return s ? new Date(s).toLocaleString('zh-CN', { hour12: false }) : '-'
+}
+
+// 模板内容以 JSON 字符串存储；坏模板只影响它自己，不让整页报错
+function parseTemplate(t: any): any | null {
+  try {
+    return JSON.parse(t.config || '{}')
+  } catch {
+    msg.error(`模板「${t.name}」内容损坏，无法导入`)
+    return null
+  }
+}
+
+const tplCols = [
+  { title: '名称', key: 'name', width: 200 },
+  {
+    title: '工位类型', key: 'station_type', width: 100,
+    render: (r: any) => stationTypeOpts.find((o) => o.value === r.station_type)?.label || r.station_type,
+  },
+  { title: '说明', key: 'description', ellipsis: { tooltip: true } },
+  { title: '更新时间', key: 'updated_at', width: 170, render: (r: any) => fmtTime(r.updated_at) },
+  {
+    title: '操作', key: 'op', width: 130,
+    render: (r: any) => h('span', null, [
+      h(NButton, {
+        size: 'tiny', text: true, type: 'primary',
+        onClick: () => importTemplate(r),
+      }, () => '导入'),
+      h('span', { style: 'margin:0 6px;color:var(--line)' }, '|'),
+      h(NButton, {
+        size: 'tiny', text: true, type: 'error',
+        onClick: () => removeTemplate(r),
+      }, () => '删除'),
+    ]),
+  },
+]
+
+async function loadTemplates() {
+  tplLoading.value = true
+  try {
+    const q = tplStationType.value ? `?station_type=${encodeURIComponent(tplStationType.value)}` : ''
+    const res: any = await http.get(`/config-templates${q}`)
+    templates.value = res.data || []
+  } catch (e: any) {
+    msg.error('加载模板失败：' + (e?.message || e))
+  } finally {
+    tplLoading.value = false
+  }
+}
+
+function openTemplates() {
+  showTplList.value = true
+  tplStationType.value = selected.value?.type || null
+  void loadTemplates()
+}
+
+function openSaveTpl() {
+  tplForm.name = ''
+  tplForm.station_type = selected.value?.type || 'winding'
+  tplForm.description = ''
+  showSaveTpl.value = true
+}
+
+// importTemplate 把模板填进编辑器。整份文档作为底座回传，
+// 这样 pallets 等本页不编辑的部分也不会在后续保存时丢失。
+function importTemplate(t: any) {
+  const payload = parseTemplate(t)
+  if (!payload) return
+  rawDoc.value = payload
+  doc.remark = payload.remark || `由模板「${t.name}」导入`
+  doc.plc = (payload.plc || []).map(normalizeDevice)
+  doc.loading = normalizeLoading(payload.loading)
+  doc.heads = normalizeHeads(payload.heads)
+  doc.alarms = (payload.alarms || []).map((r: any) => ({ ...r }))
+  problems.value = []
+  okTip.value = `已从模板「${t.name}」载入，请检查后保存并下发`
+  showTplList.value = false
+}
+
+async function saveTpl() {
+  if (!tplForm.name.trim()) {
+    msg.warning('请填写模板名称')
+    return
+  }
+  tplSaving.value = true
+  try {
+    // 版本号不进模板：导入后由中心重新分配，旧版本号会让边端误判"已是最新"
+    const config = { ...buildPayload(), version: 0 }
+    await http.post('/config-templates', {
+      name: tplForm.name.trim(),
+      station_type: tplForm.station_type,
+      description: tplForm.description,
+      config,
+    })
+    msg.success('模板已保存')
+    showSaveTpl.value = false
+  } catch (e: any) {
+    msg.error(e?.response?.data?.message || '保存模板失败')
+  } finally {
+    tplSaving.value = false
+  }
+}
+
+async function removeTemplate(t: any) {
+  try {
+    await http.delete(`/config-templates/${t.id}`)
+    msg.success('模板已删除')
+    await loadTemplates()
+  } catch (e: any) {
+    msg.error(e?.response?.data?.message || '删除模板失败')
   }
 }
 </script>
