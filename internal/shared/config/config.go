@@ -106,17 +106,17 @@ type Server struct {
 }
 
 type HA struct {
-	Mode               string `mapstructure:"mode"`
-	VIP                string `mapstructure:"vip"`
-	Peer               string `mapstructure:"peer"`
-	HeartbeatInterface string `mapstructure:"heartbeat_interface"`
+	Mode               string `mapstructure:"mode" json:"mode"`
+	VIP                string `mapstructure:"vip" json:"vip"`
+	Peer               string `mapstructure:"peer" json:"peer"`
+	HeartbeatInterface string `mapstructure:"heartbeat_interface" json:"heartbeat_interface"`
 	// StateFilePath 是 keepalived 的 notify 脚本写入本机角色的文件。
 	//
 	// 中心双机采用"两头常驻 + VIP 漂移"：两台服务器上的 igh-server 都在跑，
 	// 谁持有 VIP 谁对外服务。igh-server 读这个文件就知道自己的真实角色，
 	// 而不是像以前那样"配置写了 active-standby 就假定自己是主"。
 	// 为空时用默认路径 /var/lib/igh/keepalived.state。
-	StateFilePath string `mapstructure:"state_file"`
+	StateFilePath string `mapstructure:"state_file" json:"state_file"`
 }
 
 type Database struct {
