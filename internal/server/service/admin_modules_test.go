@@ -63,3 +63,34 @@ func TestLoadModuleOverrides(t *testing.T) {
 		t.Fatalf("坏内容应沿用配置文件值，实际 %+v", m)
 	}
 }
+
+// HA 配置与模块开关同一条约定：库里保存后重启仍生效，坏内容沿用配置文件。
+func TestLoadHAOverrides(t *testing.T) {
+	db := adminModulesTestDB(t)
+
+	h := config.HA{Mode: "standalone", VIP: "10.0.0.1"}
+	LoadHAOverrides(db, &h)
+	if h.Mode != "standalone" || h.VIP != "10.0.0.1" {
+		t.Fatalf("无记录时应保持配置文件值，实际 %+v", h)
+	}
+
+	raw, _ := json.Marshal(config.HA{
+		Mode: "active-standby", VIP: "10.0.0.100", Peer: "10.0.0.12", HeartbeatInterface: "eth1",
+	})
+	if err := db.Create(&model.SystemSetting{
+		Key: HASettingKey, Value: string(raw), Category: "system",
+	}).Error; err != nil {
+		t.Fatalf("seed setting: %v", err)
+	}
+	LoadHAOverrides(db, &h)
+	if h.Mode != "active-standby" || h.VIP != "10.0.0.100" || h.Peer != "10.0.0.12" {
+		t.Fatalf("库里的 HA 配置应覆盖配置文件，实际 %+v", h)
+	}
+
+	db.Model(&model.SystemSetting{}).Where("key = ?", HASettingKey).Update("value", "{broken")
+	h.Mode = "standalone"
+	LoadHAOverrides(db, &h)
+	if h.Mode != "standalone" {
+		t.Fatalf("坏内容应沿用配置文件值，实际 %+v", h)
+	}
+}

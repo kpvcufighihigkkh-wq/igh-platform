@@ -28,6 +28,19 @@
         </n-space>
       </n-tab-pane>
       <n-tab-pane name="ha" tab="高可用">
+        <!-- 本机实时角色：配置写的是"期望"，这里显示"此刻实际" -->
+        <n-descriptions v-if="haStatus" bordered size="small" :column="4" style="margin-bottom:16px">
+          <n-descriptions-item label="本机角色">
+            <n-tag :type="haStatus.role === 'active' ? 'success' : haStatus.role === 'standby' ? 'warning' : 'default'" size="small" :bordered="false">
+              {{ roleText(haStatus.role) }}
+            </n-tag>
+          </n-descriptions-item>
+          <n-descriptions-item label="角色来源">
+            {{ haStatus.source === 'keepalived' ? 'keepalived 状态文件' : '配置文件默认值' }}
+          </n-descriptions-item>
+          <n-descriptions-item label="对端存活">{{ haStatus.peer_alive ? '是' : '否' }}</n-descriptions-item>
+          <n-descriptions-item label="运行时长">{{ fmtUptime(haStatus.uptime_sec) }}</n-descriptions-item>
+        </n-descriptions>
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
           <n-switch :value="ha.mode!=='standalone'" @update:value="(val: boolean) => { ha.mode = val ? 'active-standby' : 'standalone' }" />
           <span style="font-weight:bold">{{ ha.mode === 'standalone' ? '未启用高可用' : '已启用高可用（主备模式）' }}</span>
@@ -37,6 +50,7 @@
             <n-form-item label="虚拟IP"><n-input v-model:value="ha.vip" placeholder="如 192.168.1.100" /></n-form-item>
             <n-form-item label="对端节点"><n-input v-model:value="ha.peer" placeholder="对端IP地址" /></n-form-item>
             <n-form-item label="心跳网卡"><n-input v-model:value="ha.heartbeat_interface" placeholder="eth0" /></n-form-item>
+            <n-form-item label="状态文件"><n-input v-model:value="ha.state_file" placeholder="留空用 /var/lib/igh/keepalived.state" /></n-form-item>
           </n-form>
         </template>
         <n-space style="margin-top:12px">
@@ -46,7 +60,9 @@
             确认重启服务？重启期间服务将短暂不可用。
           </n-popconfirm>
         </n-space>
-        <n-alert type="info" style="margin-top:12px">保存配置后需点击"重启服务生效"，服务将自动重启并加载新配置。</n-alert>
+        <n-alert type="info" style="margin-top:12px">
+          保存会写入数据库，重启后仍生效（不再回退配置文件）。保存后需重启服务，VIP 与对端才会按新值工作。
+        </n-alert>
       </n-tab-pane>
       <n-tab-pane name="dict" tab="数据字典">
         <n-space style="margin-bottom:12px" justify="space-between">
@@ -137,6 +153,8 @@ const lines = ref<any[]>([])
 const productTypes = ref<any[]>([])
 const modules = ref<any>({})
 const ha = ref<any>({})
+// 本机实时角色：与配置分开存，保存表单不会把它当作配置回传
+const haStatus = ref<any>(null)
 const logLines = ref<string[]>([])
 const showBindForm = ref(false)
 const showPtForm = ref(false)
@@ -262,7 +280,26 @@ async function fetchBindings() { bindings.value = ((await http.get('/admin/stati
 async function fetchLines() { lines.value = ((await http.get('/admin/production-lines')) as any).data || [] }
 async function fetchProductTypes() { productTypes.value = ((await http.get('/admin/product-types')) as any).data || [] }
 async function fetchModules() { modules.value = ((await http.get('/admin/modules')) as any).data || {} }
-async function fetchHA() { ha.value = ((await http.get('/admin/ha-status')) as any).data || {} }
+async function fetchHA() {
+  const d: any = ((await http.get('/admin/ha-status')) as any).data || {}
+  // 新版返回 {config, status}；旧版直接返回配置对象，两种都兼容
+  ha.value = d.config || d
+  haStatus.value = d.status || null
+}
+
+function roleText(role?: string) {
+  if (role === 'active') return '主（持有 VIP）'
+  if (role === 'standby') return '备（不对外服务）'
+  return '单机'
+}
+
+function fmtUptime(sec?: number) {
+  const n = Number(sec || 0)
+  if (n <= 0) return '-'
+  const h = Math.floor(n / 3600)
+  const m = Math.floor((n % 3600) / 60)
+  return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分`
+}
 async function fetchLogs() { logLines.value = ((await http.get('/admin/logs?lines=50')) as any).data?.lines || [] }
 async function fetchDictCategories() { dictCategories.value = ((await http.get('/admin/dict-items?category=dict_category')) as any).data || [] }
 async function fetchDict() { dictItems.value = ((await http.get(`/admin/dict-items?category=${dictCategory.value}`)) as any).data || [] }

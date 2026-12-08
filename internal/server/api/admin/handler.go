@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/igh-platform/igh-platform/internal/server/archive"
+	"github.com/igh-platform/igh-platform/internal/server/ha"
 	"github.com/igh-platform/igh-platform/internal/server/model"
 	"github.com/igh-platform/igh-platform/internal/server/service"
 	"github.com/igh-platform/igh-platform/internal/shared/config"
@@ -21,10 +22,12 @@ type Handler struct {
 	logPath string
 	// archiver 为 nil 表示归档未启用
 	archiver *archive.Service
+	// haManager 提供本机实时角色；为 nil 时只返回配置值
+	haManager *ha.Manager
 }
 
-func NewHandler(svc *service.AdminService, cfg *config.ProjectConfig, logPath string, archiver *archive.Service) *Handler {
-	return &Handler{svc: svc, cfg: cfg, logPath: logPath, archiver: archiver}
+func NewHandler(svc *service.AdminService, cfg *config.ProjectConfig, logPath string, archiver *archive.Service, haManager *ha.Manager) *Handler {
+	return &Handler{svc: svc, cfg: cfg, logPath: logPath, archiver: archiver, haManager: haManager}
 }
 
 func (h *Handler) RegisterRoutes(rg *gin.RouterGroup) {
@@ -166,13 +169,34 @@ func (h *Handler) updateModules(c *gin.Context) {
 }
 
 func (h *Handler) haStatus(c *gin.Context) {
-	c.JSON(200, types.Response{Code: 0, Data: h.cfg.HA})
+	// 配置值 + 本机实时状态分开返回：
+	// 表单编辑的是配置，运维想看的是"我这一台现在到底是主还是备、VIP 从哪来的"。
+	data := gin.H{"config": h.cfg.HA}
+	if h.haManager != nil {
+		data["status"] = h.haManager.GetStatus()
+	}
+	c.JSON(200, types.Response{Code: 0, Data: data})
 }
 
 func (h *Handler) updateHA(c *gin.Context) {
 	var ha config.HA
 	if err := c.ShouldBindJSON(&ha); err != nil {
 		c.JSON(400, types.Response{Code: 400, Message: err.Error()})
+		return
+	}
+	// 落库：只改进程内字段时重启即回退 project.yaml。
+	raw, err := json.Marshal(ha)
+	if err != nil {
+		c.JSON(500, types.Response{Code: 500, Message: "序列化 HA 配置失败"})
+		return
+	}
+	if err := h.svc.UpdateSettings([]model.SystemSetting{{
+		Key:         service.HASettingKey,
+		Value:       string(raw),
+		Category:    "system",
+		Description: "高可用配置（JSON）",
+	}}); err != nil {
+		c.JSON(500, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
 	h.cfg.HA = ha

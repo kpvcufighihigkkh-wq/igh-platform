@@ -14,6 +14,29 @@ import (
 // ModuleSettingKey 是功能模块开关在 system_settings 的键。
 const ModuleSettingKey = "modules"
 
+// HASettingKey 是高可用配置在 system_settings 的键。
+const HASettingKey = "ha"
+
+// LoadHAOverrides 用库里的 HA 配置覆盖配置文件值。
+//
+// 与模块开关同一套约定：管理端保存后必须重启仍生效，
+// 否则现场改一次、重启一次就回退，配置页形同虚设。
+func LoadHAOverrides(db *gorm.DB, ha *config.HA) {
+	var s model.SystemSetting
+	if err := db.Where("key = ?", HASettingKey).First(&s).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			logger.L.Warnw("读取 HA 配置失败，沿用配置文件", "error", err)
+		}
+		return
+	}
+	var saved config.HA
+	if err := json.Unmarshal([]byte(s.Value), &saved); err != nil {
+		logger.L.Warnw("HA 配置内容损坏，沿用配置文件", "value", s.Value, "error", err)
+		return
+	}
+	*ha = saved
+}
+
 // LoadModuleOverrides 用库里的开关覆盖配置文件值。
 //
 // 只改进程内字段时，重启就回退 project.yaml，现场改一次还得再改一次。

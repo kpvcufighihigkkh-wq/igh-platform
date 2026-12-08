@@ -48,7 +48,6 @@ func main() {
 	)
 
 	haManager := ha.NewManager(cfg.HA)
-	go haManager.Start()
 
 	db, dbPool, err := database.Connect(cfg.Database)
 	if err != nil {
@@ -59,9 +58,16 @@ func main() {
 		log.Fatalf("auto migrate: %v", err)
 	}
 	database.Seed(db)
-	// 模块开关以库里保存的为准：管理端改过后重启仍生效，而不是回退配置文件。
+	// 模块开关与 HA 配置以库里保存的为准：管理端改过后重启仍生效，
+	// 而不是回退配置文件。
 	service.LoadModuleOverrides(db, &cfg.Modules)
+	service.LoadHAOverrides(db, &cfg.HA)
 	logger.L.Info("database connected and migrated")
+
+	// HA 管理器读的是覆盖后的配置：库里的 VIP/对端才是现场最新值。
+	// 必须在 LoadHAOverrides 之后创建，否则启动时按 project.yaml 的角色行事。
+	haManager = ha.NewManager(cfg.HA)
+	go haManager.Start()
 
 	hub := ws.NewHub()
 	go hub.Run()

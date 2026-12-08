@@ -181,7 +181,7 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 		trace.NewHandler(traceSvc).RegisterRoutes(mgmt)
 
 		// Admin (always enabled)
-		adminHandler := admin.NewHandler(adminSvc, cfg, logPath, archiver)
+		adminHandler := admin.NewHandler(adminSvc, cfg, logPath, archiver, haManager)
 		adminHandler.RegisterRoutes(mgmt)
 
 		// 用户与角色管理（always enabled）
