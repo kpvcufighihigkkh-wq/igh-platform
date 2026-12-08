@@ -304,3 +304,46 @@ func TestUpgradePasswordHash_WeakPasswordDoesNotFail(t *testing.T) {
 		t.Fatalf("弱口令升级应静默跳过而不是返回错误: %v", err)
 	}
 }
+
+// 管理员重置口令后，账号必须进入"待改密"状态：临时口令不能长期使用。
+func TestResetPassword_MarksMustChange(t *testing.T) {
+	db, svc := testUserDB(t)
+	u := seedUser(t, db, "reset01", "igh2026ok", 2, 1)
+
+	if err := svc.ResetPassword(u.ID, "temp2026ok"); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	var stored model.User
+	db.First(&stored, u.ID)
+	if !stored.MustChangePassword {
+		t.Fatal("重置口令后应标记 must_change_password")
+	}
+
+	// 本人改密成功后清零
+	if err := svc.ChangePassword(u.ID, "temp2026ok", "mine2026ok"); err != nil {
+		t.Fatalf("change: %v", err)
+	}
+	db.First(&stored, u.ID)
+	if stored.MustChangePassword {
+		t.Fatal("本人改密后应清除 must_change_password")
+	}
+}
+
+// 管理员代建的账号同样要首登改密：初始口令是按约定给的。
+func TestCreateUser_MarksMustChange(t *testing.T) {
+	db, svc := testUserDB(t)
+	var role model.Role
+	db.Where("code = ?", "winding_op").First(&role)
+
+	v, err := svc.CreateUser(CreateUserReq{
+		Username: "newop01", Name: "新操作员", Password: "init2026ok", RoleID: role.ID,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	var stored model.User
+	db.First(&stored, v.ID)
+	if !stored.MustChangePassword {
+		t.Fatal("新建账号应标记 must_change_password")
+	}
+}

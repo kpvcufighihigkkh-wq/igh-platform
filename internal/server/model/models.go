@@ -48,9 +48,12 @@ type User struct {
 	RoleID    int64      `json:"role_id"`
 	StationID *int64     `json:"station_id,omitempty"`
 	Status    int        `gorm:"default:1" json:"status"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	DeletedAt *time.Time `gorm:"index" json:"-"`
+	// MustChangePassword 标记"口令仍是初始/临时口令"，登录后必须先改密。
+	// 种子账号与管理员重置过口令的账号为 true；用户改密成功后清零。
+	MustChangePassword bool       `gorm:"default:false" json:"must_change_password"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	DeletedAt          *time.Time `gorm:"index" json:"-"`
 }
 
 type Role struct {

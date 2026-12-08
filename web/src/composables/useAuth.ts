@@ -24,6 +24,11 @@ export function useAuth() {
   async function doLogin(username: string, password: string): Promise<string | null> {
     try {
       const res: any = await http.post('/auth/login', { username, password })
+      // 初始/临时口令：令牌只够调改密接口，业务请求会被后端 403。
+      // 这里不落盘，直接提示去登录页改密，避免"登录成功却处处报错"。
+      if (res.data.must_change_password) {
+        return '首次登录需在登录页修改口令'
+      }
       token.value = res.data.token
       userName.value = res.data.user?.name || username
       localStorage.setItem('token', res.data.token)

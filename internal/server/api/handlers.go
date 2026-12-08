@@ -58,11 +58,13 @@ func handleLogin(cfg *config.ProjectConfig, db *gorm.DB) gin.HandlerFunc {
 		var role model.Role
 		db.First(&role, user.RoleID)
 
-		token, _ := middleware.GenerateToken(user.ID, user.Username, role.Code)
+		token, _ := middleware.GenerateToken(user.ID, user.Username, role.Code, user.MustChangePassword)
 		c.JSON(200, types.Response{Code: 0, Data: gin.H{
 			"token": token,
 			"user":  gin.H{"id": user.ID, "name": user.Name, "username": user.Username},
 			"role":  gin.H{"code": role.Code, "name": role.Name},
+			// 前端据此先弹改密框，不跳业务页
+			"must_change_password": user.MustChangePassword,
 		}})
 	}
 }

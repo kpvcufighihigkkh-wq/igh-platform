@@ -23,6 +23,12 @@ http.interceptors.response.use(
       moduleDisabled.value = err.response.data.message
       return Promise.reject(err)
     }
+    // 初始/临时口令未改：业务接口被后端拒绝，回到登录页完成改密。
+    // 弹窗被关掉时靠这里兜底，不会留下一个"能登录但什么都干不了"的会话。
+    if (err.response?.status === 403 && err.response?.data?.message?.includes('需先修改口令')) {
+      localStorage.removeItem('token')
+      window.location.href = '/login'
+    }
     if (err.response?.status === 401 && window.location.pathname.startsWith('/admin')) {
       localStorage.removeItem('token')
       window.location.href = '/login'

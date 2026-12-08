@@ -37,6 +37,38 @@
         </n-form>
       </div>
     </main>
+
+    <!-- 首登强制改密：初始口令是公开的弱口令，改完才进业务页 -->
+    <n-modal
+      v-model:show="showChangePwd"
+      preset="card"
+      title="首次登录，请先修改口令"
+      style="width:420px"
+      :mask-closable="false"
+      :closable="true"
+      @after-leave="abortChange"
+    >
+      <n-alert type="warning" :bordered="false" style="margin-bottom:12px">
+        当前使用的是初始/临时口令。修改后方可进入系统，口令至少 8 位。
+      </n-alert>
+      <n-form label-placement="left" label-width="90">
+        <n-form-item label="原口令">
+          <n-input v-model:value="pwdForm.old" type="password" placeholder="请输入当前口令" />
+        </n-form-item>
+        <n-form-item label="新口令">
+          <n-input v-model:value="pwdForm.next" type="password" placeholder="至少 8 位" />
+        </n-form-item>
+        <n-form-item label="确认新口令">
+          <n-input v-model:value="pwdForm.confirm" type="password" placeholder="再输入一次" />
+        </n-form-item>
+      </n-form>
+      <n-text type="error" v-if="pwdErr" style="display:block;margin-bottom:8px">{{ pwdErr }}</n-text>
+      <template #footer>
+        <n-space justify="end">
+          <n-button :loading="pwdSaving" type="primary" @click="submitChangePwd">修改并进入</n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -56,30 +88,92 @@ const rules = {
   password: { required: true, message: '请输入密码' },
 }
 
+// 首登改密：先记住登录返回的令牌与用户信息，改密成功后再落盘并跳转。
+// 令牌本身带 pwd 声明，后端只放行改密接口，所以暂存不会有越权风险。
+const showChangePwd = ref(false)
+const pwdSaving = ref(false)
+const pwdErr = ref('')
+const pwdForm = reactive({ old: '', next: '', confirm: '' })
+const pending = ref<{ token: string; role: string; name: string; id: number } | null>(null)
+
+const roleRoutes: Record<string, string> = {
+  admin: '/admin/dashboard',
+  winding_op: '/station/winding',
+  sorting_op: '/station/sorting',
+  packaging_op: '/station/packaging',
+  warehouse_op: '/station/warehouse',
+  viewer: '/board/overview',
+}
+
+function enterAs(role: string) {
+  router.push(roleRoutes[role] || '/admin/dashboard')
+}
+
 async function handleLogin() {
   if (!form.username || !form.password) return
   loading.value = true
   err.value = ''
   try {
     const res: any = await http.post('/auth/login', { username: form.username, password: form.password })
-    auth.setToken(res.data.token)
-    localStorage.setItem('role', res.data.role?.code || '')
-    localStorage.setItem('userName', res.data.user?.name || '')
     const role = res.data.role?.code || 'admin'
-    const roleRoutes: Record<string, string> = {
-      admin: '/admin/dashboard',
-      winding_op: '/station/winding',
-      sorting_op: '/station/sorting',
-      packaging_op: '/station/packaging',
-      warehouse_op: '/station/warehouse',
-      viewer: '/board/overview',
+    const name = res.data.user?.name || ''
+
+    if (res.data.must_change_password) {
+      pending.value = { token: res.data.token, role, name, id: res.data.user?.id }
+      auth.setToken(res.data.token) // 改密请求要带令牌
+      pwdForm.old = form.password
+      pwdForm.next = ''
+      pwdForm.confirm = ''
+      pwdErr.value = ''
+      showChangePwd.value = true
+      return
     }
-    router.push(roleRoutes[role] || '/admin/dashboard')
+
+    auth.setToken(res.data.token)
+    localStorage.setItem('role', role)
+    localStorage.setItem('userName', name)
+    enterAs(role)
   } catch {
     err.value = '用户名或密码错误'
   } finally {
     loading.value = false
   }
+}
+
+async function submitChangePwd() {
+  if (!pending.value) return
+  pwdErr.value = ''
+  if (!pwdForm.next) { pwdErr.value = '请输入新口令'; return }
+  if (pwdForm.next !== pwdForm.confirm) { pwdErr.value = '两次输入的新口令不一致'; return }
+  pwdSaving.value = true
+  try {
+    await http.post(`/admin/users/${pending.value.id}/change-password`, {
+      old_password: pwdForm.old,
+      new_password: pwdForm.next,
+    })
+    // 旧令牌带 pwd 声明，改密后必须重新登录拿新令牌
+    const res: any = await http.post('/auth/login', { username: form.username, password: pwdForm.next })
+    auth.setToken(res.data.token)
+    localStorage.setItem('role', pending.value.role)
+    localStorage.setItem('userName', pending.value.name)
+    // 先清掉 pending 再关弹窗：after-leave 的 abortChange 据此判断无需清理
+    pending.value = null
+    showChangePwd.value = false
+    enterAs(localStorage.getItem('role') || 'admin')
+  } catch (e: any) {
+    pwdErr.value = e?.response?.data?.message || '修改口令失败，请检查原口令'
+  } finally {
+    pwdSaving.value = false
+  }
+}
+
+// 用户关掉改密框：不留一个不能用的令牌。
+// 注意成功路径会先把 pending 置空，这里只处理"没改就关了"。
+function abortChange() {
+  if (!pending.value) return
+  pending.value = null
+  auth.logout()
+  form.password = ''
 }
 </script>
 

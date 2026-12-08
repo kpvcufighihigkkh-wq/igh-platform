@@ -49,12 +49,13 @@ func Seed(db *gorm.DB) {
 	db.Create(&roles)
 
 	// Users
+	// 种子口令都是公开的弱口令，必须标记为"待改密"：登录后先改密才能用系统。
 	users := []model.User{
-		{Username: "admin", Password: hashPwd("admin123"), Name: "系统管理员", RoleID: roles[0].ID},
-		{Username: "winding01", Password: hashPwd("123456"), Name: "卷绕员张三", RoleID: roles[1].ID},
-		{Username: "sorting01", Password: hashPwd("123456"), Name: "分拣员李四", RoleID: roles[2].ID},
-		{Username: "packaging01", Password: hashPwd("123456"), Name: "包装员王五", RoleID: roles[3].ID},
-		{Username: "warehouse01", Password: hashPwd("123456"), Name: "仓库员赵六", RoleID: roles[4].ID},
+		{Username: "admin", Password: hashPwd("admin123"), Name: "系统管理员", RoleID: roles[0].ID, MustChangePassword: true},
+		{Username: "winding01", Password: hashPwd("123456"), Name: "卷绕员张三", RoleID: roles[1].ID, MustChangePassword: true},
+		{Username: "sorting01", Password: hashPwd("123456"), Name: "分拣员李四", RoleID: roles[2].ID, MustChangePassword: true},
+		{Username: "packaging01", Password: hashPwd("123456"), Name: "包装员王五", RoleID: roles[3].ID, MustChangePassword: true},
+		{Username: "warehouse01", Password: hashPwd("123456"), Name: "仓库员赵六", RoleID: roles[4].ID, MustChangePassword: true},
 	}
 	db.Create(&users)
 

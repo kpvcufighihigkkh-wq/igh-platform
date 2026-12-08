@@ -156,6 +156,8 @@ func (s *UserService) CreateUser(req CreateUserReq) (*UserView, error) {
 		RoleID:    req.RoleID,
 		StationID: req.StationID,
 		Status:    1,
+		// 管理员代设的口令是临时口令：本人第一次登录必须先改密
+		MustChangePassword: true,
 	}
 
 	// 依赖数据库唯一索引而不是"先查再插"：
@@ -278,6 +280,8 @@ func (s *UserService) ResetPassword(id int64, newPassword string) error {
 	}
 	res := s.db.Model(&model.User{}).Where("id = ?", id).Updates(map[string]any{
 		"password": hash, "updated_at": time.Now(),
+		// 重置出来的是临时口令：本人下次登录必须先改掉
+		"must_change_password": true,
 	})
 	if res.Error != nil {
 		return res.Error
@@ -312,6 +316,8 @@ func (s *UserService) ChangePassword(id int64, oldPassword, newPassword string) 
 	}
 	return s.db.Model(&user).Updates(map[string]any{
 		"password": hash, "updated_at": time.Now(),
+		// 本人改密后，"必须改密"的约束解除
+		"must_change_password": false,
 	}).Error
 }
 

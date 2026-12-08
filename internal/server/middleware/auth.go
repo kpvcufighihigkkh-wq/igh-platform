@@ -76,19 +76,42 @@ func JWTAuth() gin.HandlerFunc {
 			return
 		}
 
+		// 首登强制改密：口令未改前签发的令牌带 pwd=1。
+		// 只放行"改自己的口令"这一个接口，其余业务接口一律拒绝——
+		// 否则前端弹窗关掉就绕过了，等于没强制。
+		if mustChange, _ := claims["pwd"].(bool); mustChange && !isPasswordChangePath(c) {
+			c.AbortWithStatusJSON(403, types.Response{
+				Code:    403,
+				Message: "首次登录需先修改口令",
+			})
+			return
+		}
+
 		c.Set("user_id", claims["sub"])
 		c.Set("role", claims["role"])
 		c.Next()
 	}
 }
 
-func GenerateToken(userID int64, username, role string) (string, error) {
+// isPasswordChangePath 判断是否是"用户改自己口令"的接口。
+// 按路径尾段匹配：路由为 POST /admin/users/:id/change-password。
+func isPasswordChangePath(c *gin.Context) bool {
+	return c.Request.Method == "POST" &&
+		strings.HasSuffix(strings.TrimSuffix(c.Request.URL.Path, "/"), "/change-password")
+}
+
+// GenerateToken 签发管理端令牌。mustChangePassword 为真时写入 pwd 声明，
+// 让 JWTAuth 在网络层就把业务请求挡下来。
+func GenerateToken(userID int64, username, role string, mustChangePassword bool) (string, error) {
 	claims := jwt.MapClaims{
 		"sub":      userID,
 		"username": username,
 		"role":     role,
 		"exp":      time.Now().Add(24 * time.Hour).Unix(),
 		"iat":      time.Now().Unix(),
+	}
+	if mustChangePassword {
+		claims["pwd"] = true
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(jwtSecret)
