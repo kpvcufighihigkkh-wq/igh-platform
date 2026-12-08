@@ -26,6 +26,8 @@ func (h *Handler) RegisterRoutes(rg *gin.RouterGroup, mw ...gin.HandlerFunc) {
 	g.POST("/quality/sorting", h.setSorting)
 	g.POST("/quality/weighing", h.setWeighing)
 	g.GET("/quality/distribution", h.gradeDistribution)
+	g.GET("/dye-tests", h.listDyeTests)
+	g.POST("/dye-tests", h.createDyeTest)
 }
 
 func (h *Handler) listGrades(c *gin.Context) {
@@ -111,3 +113,45 @@ func (h *Handler) gradeDistribution(c *gin.Context) {
 	}
 	c.JSON(200, types.Response{Code: 0, Data: dist})
 }
+
+type createDyeTestReq struct {
+	LotID      int64  `json:"lot_id" binding:"required"`
+	SampleCode string `json:"sample_code"`
+	GradeCode  string `json:"grade_code" binding:"required"`
+	DefectCode string `json:"defect_code"`
+	Operator   string `json:"operator"`
+	Remark     string `json:"remark"`
+}
+
+func (h *Handler) createDyeTest(c *gin.Context) {
+	var req createDyeTestReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, types.Response{Code: 400, Message: err.Error()})
+		return
+	}
+	rec, applied, err := h.svc.CreateDyeTest(service.DyeTestInput{
+		LotID:      req.LotID,
+		SampleCode: req.SampleCode,
+		GradeCode:  req.GradeCode,
+		DefectCode: req.DefectCode,
+		Operator:   req.Operator,
+		Remark:     req.Remark,
+	})
+	if err != nil {
+		// 等级未定义、批次不存在都是录入方可修正的输入问题，回 400 而不是 500。
+		c.JSON(400, types.Response{Code: 400, Message: err.Error()})
+		return
+	}
+	c.JSON(201, types.Response{Code: 0, Data: gin.H{"record": rec, "applied_bobbins": applied}})
+}
+
+func (h *Handler) listDyeTests(c *gin.Context) {
+	lotID, _ := strconv.ParseInt(c.Query("lot_id"), 10, 64)
+	tests, err := h.svc.ListDyeTests(lotID)
+	if err != nil {
+		c.JSON(500, types.Response{Code: 500, Message: err.Error()})
+		return
+	}
+	c.JSON(200, types.Response{Code: 0, Data: tests})
+}
+

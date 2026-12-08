@@ -49,6 +49,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&model.Grade{},
 		&model.Defect{},
 		&model.WeighingRule{},
+		&model.DyeTest{},
 		&model.PickingOrder{},
 		&model.PackingOrder{},
 		&model.Pallet{},

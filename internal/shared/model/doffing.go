@@ -42,6 +42,9 @@ type Bobbin struct {
 	PositionDetail   []byte     `gorm:"type:text" json:"position_detail,omitempty"`
 	SortingGrade     string     `gorm:"size:8" json:"sorting_grade,omitempty"`
 	WeightGrade      string     `gorm:"size:8" json:"weight_grade,omitempty"`
+	// DyeGrade 是染判（染色判定）给出的等级，由批次级染判记录回写。
+	// 与 sorting/weight/vision 一起取最差作为 final_grade。
+	DyeGrade         string     `gorm:"size:8" json:"dye_grade,omitempty"`
 	FinalGrade       string     `gorm:"size:8" json:"final_grade,omitempty"`
 	DefectCode       string     `gorm:"size:32" json:"defect_code,omitempty"`
 	Weight           *float64   `gorm:"type:decimal(10,3)" json:"weight,omitempty"`

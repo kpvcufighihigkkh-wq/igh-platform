@@ -26,6 +26,14 @@
           </n-space>
           <n-data-table :columns="ruleColumns" :data="rules" :bordered="false" />
         </n-tab-pane>
+
+        <n-tab-pane name="dye" tab="染判">
+          <n-space justify="space-between" style="margin-bottom: 12px">
+            <n-select v-model:value="dyeLotId" :options="lotOptions" style="width: 200px" clearable placeholder="按批次" />
+            <n-button type="primary" @click="showDyeModal = true">录入染判</n-button>
+          </n-space>
+          <n-data-table :columns="dyeColumns" :data="dyeTests" :bordered="false" />
+        </n-tab-pane>
       </n-tabs>
     </n-card>
 
@@ -35,6 +43,25 @@
         <n-form-item label="最大重量"><n-input-number v-model:value="ruleForm.max_weight" :precision="3" style="width: 100%" /></n-form-item>
         <n-form-item label="等级"><n-input v-model:value="ruleForm.grade_code" placeholder="如 AA" /></n-form-item>
         <n-button type="primary" block @click="createRule">创建</n-button>
+      </n-form>
+    </n-modal>
+
+    <n-modal v-model:show="showDyeModal" preset="card" title="录入染判" style="width: 460px">
+      <n-form :model="dyeForm" label-placement="left" label-width="90">
+        <n-form-item label="批次">
+          <n-select v-model:value="dyeForm.lot_id" :options="lotOptions" placeholder="选择批次" />
+        </n-form-item>
+        <n-form-item label="抽检丝锭"><n-input v-model:value="dyeForm.sample_code" placeholder="丝锭编码（可空）" /></n-form-item>
+        <n-form-item label="判定等级">
+          <n-select v-model:value="dyeForm.grade_code" :options="gradeOptions" placeholder="选择等级" />
+        </n-form-item>
+        <n-form-item label="缺陷"><n-input v-model:value="dyeForm.defect_code" placeholder="缺陷代码（可空）" /></n-form-item>
+        <n-form-item label="判定人"><n-input v-model:value="dyeForm.operator" placeholder="姓名（可空）" /></n-form-item>
+        <n-form-item label="备注"><n-input v-model:value="dyeForm.remark" type="textarea" :rows="2" /></n-form-item>
+        <n-button type="primary" block :disabled="!dyeForm.lot_id || !dyeForm.grade_code" @click="createDyeTest">提交</n-button>
+        <n-text depth="3" style="font-size: 12px; margin-top: 8px; display: block">
+          判定等级会回写到该批次未打包丝锭，与分拣/称重/外检等级取最差作为最终等级。
+        </n-text>
       </n-form>
     </n-modal>
   </div>
@@ -75,6 +102,7 @@ const bobbinColumns = [
   { title: '位置', key: 'current_position', width: 80 },
   { title: '分拣等级', key: 'sorting_grade', width: 80, render: (r: any) => r.sorting_grade ? h(NTag, { size: 'small', type: 'info' }, () => r.sorting_grade) : '-' },
   { title: '重量', key: 'weight', width: 80, render: (r: any) => r.weight ? `${r.weight}g` : '-' },
+  { title: '染判等级', key: 'dye_grade', width: 90, render: (r: any) => r.dye_grade ? h(NTag, { size: 'small', type: gradeType(r.dye_grade) }, () => r.dye_grade) : '-' },
   { title: '最终等级', key: 'final_grade', width: 80, render: (r: any) => r.final_grade ? h(NTag, { size: 'small', type: gradeType(r.final_grade) }, () => r.final_grade) : '-' },
   { title: '状态', key: 'status', width: 80, render: (r: any) => tStatus(r.status) },
 ]
@@ -152,13 +180,51 @@ async function createRule() {
   fetchRules()
 }
 
+// --- Dye tests ---
+const dyeTests = ref<any[]>([])
+const dyeLotId = ref<number | null>(null)
+const showDyeModal = ref(false)
+const dyeForm = ref({ lot_id: null as number | null, sample_code: '', grade_code: '', defect_code: '', operator: '', remark: '' })
+
+const gradeOptions = computed(() =>
+  grades.value.filter((g: any) => g.category === 'sorting').map((g: any) => ({ label: `${g.code} ${g.name}`, value: g.code })),
+)
+const dyeColumns = [
+  { title: 'ID', key: 'id', width: 60 },
+  { title: '批次', key: 'lot_code', width: 160 },
+  { title: '抽检丝锭', key: 'sample_code', width: 140, render: (r: any) => r.sample_code || '-' },
+  { title: '判定等级', key: 'grade_code', width: 90, render: (r: any) => h(NTag, { size: 'small', type: gradeType(r.grade_code) }, () => r.grade_code) },
+  { title: '缺陷', key: 'defect_code', width: 100, render: (r: any) => r.defect_code || '-' },
+  { title: '判定人', key: 'operator', width: 90, render: (r: any) => r.operator || '-' },
+  { title: '判定时间', key: 'tested_at', width: 170 },
+  { title: '备注', key: 'remark' },
+]
+
+async function fetchDyeTests() {
+  const params = new URLSearchParams()
+  if (dyeLotId.value) params.set('lot_id', String(dyeLotId.value))
+  const res: any = await http.get(`/dye-tests?${params}`)
+  dyeTests.value = res.data || []
+}
+
+async function createDyeTest() {
+  if (!dyeForm.value.lot_id || !dyeForm.value.grade_code) return
+  await http.post('/dye-tests', dyeForm.value)
+  showDyeModal.value = false
+  dyeForm.value = { lot_id: null, sample_code: '', grade_code: '', defect_code: '', operator: '', remark: '' }
+  fetchDyeTests()
+  fetchBobbins()
+}
+
 watch(bobbinLotId, () => { bobbinPage.value = 1; fetchBobbins() })
 watch(bobbinStatus, () => { bobbinPage.value = 1; fetchBobbins() })
 watch(ruleLotId, fetchRules)
+watch(dyeLotId, fetchDyeTests)
 watch(activeTab, (tab) => {
   if (tab === 'grades') fetchGrades()
   if (tab === 'defects') fetchDefects()
   if (tab === 'rules') fetchRules()
+  if (tab === 'dye') { fetchGrades(); fetchDyeTests() }
 })
 onMounted(() => { fetchLots(); fetchBobbins() })
 </script>

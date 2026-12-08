@@ -235,7 +235,7 @@ func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName strin
 
 // --- Bobbins ---
 
-func (s *ProductionService) ListBobbins(lotID int64, status string, page, pageSize int) ([]model.Bobbin, int64, error) {
+func (s *ProductionService) ListBobbins(lotID int64, status, grade string, page, pageSize int) ([]model.Bobbin, int64, error) {
 	var bobbins []model.Bobbin
 	var total int64
 	q := s.db.Model(&model.Bobbin{})
@@ -244,6 +244,10 @@ func (s *ProductionService) ListBobbins(lotID int64, status string, page, pageSi
 	}
 	if status != "" {
 		q = q.Where("status = ?", status)
+	}
+	// grade 按最终等级过滤：分拣/包装工位按等级分流取锭（降等 A/B/C 分区）。
+	if grade != "" {
+		q = q.Where("final_grade = ?", grade)
 	}
 	q.Count(&total)
 	err := q.Order("created_at DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&bobbins).Error

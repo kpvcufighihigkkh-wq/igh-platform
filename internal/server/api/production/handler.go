@@ -135,8 +135,9 @@ func (h *Handler) listDoffings(c *gin.Context) {
 func (h *Handler) listBobbins(c *gin.Context) {
 	lotID, _ := strconv.ParseInt(c.Query("lot_id"), 10, 64)
 	status := c.Query("status")
+	grade := c.Query("grade")
 	page, pageSize := parsePagination(c)
-	bobbins, total, err := h.svc.ListBobbins(lotID, status, page, pageSize)
+	bobbins, total, err := h.svc.ListBobbins(lotID, status, grade, page, pageSize)
 	if err != nil {
 		c.JSON(500, types.Response{Code: 500, Message: err.Error()})
 		return

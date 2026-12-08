@@ -28,6 +28,7 @@ type Alarm = sharedmodel.Alarm
 type Grade = sharedmodel.Grade
 type Defect = sharedmodel.Defect
 type WeighingRule = sharedmodel.WeighingRule
+type DyeTest = sharedmodel.DyeTest
 
 type PickingOrder = sharedmodel.PickingOrder
 type PackingOrder = sharedmodel.PackingOrder

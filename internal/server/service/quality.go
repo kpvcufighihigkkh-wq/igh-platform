@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -144,12 +145,17 @@ func (s *QualityService) SetVisionResult(bobbinID int64, grade, defectType strin
 // --- Final Grade ---
 
 func (s *QualityService) computeFinalGrade(bobbinID int64) error {
+	return computeFinalGradeWith(s.db, bobbinID)
+}
+
+// computeFinalGradeWith 在给定连接（可能是事务）上重算最终等级。
+func computeFinalGradeWith(db *gorm.DB, bobbinID int64) error {
 	var bobbin model.Bobbin
-	if err := s.db.First(&bobbin, bobbinID).Error; err != nil {
+	if err := db.First(&bobbin, bobbinID).Error; err != nil {
 		return err
 	}
 
-	// Final grade = worst of (sorting, weight, vision)
+	// Final grade = worst of (sorting, weight, vision, dye)
 	final := bestGrade()
 	if bobbin.SortingGrade != "" {
 		final = worstGrade(final, bobbin.SortingGrade)
@@ -160,13 +166,116 @@ func (s *QualityService) computeFinalGrade(bobbinID int64) error {
 	if bobbin.VisionGrade != "" {
 		final = worstGrade(final, bobbin.VisionGrade)
 	}
+	if bobbin.DyeGrade != "" {
+		final = worstGrade(final, bobbin.DyeGrade)
+	}
 
 	if final == bestGrade() && bobbin.SortingGrade == "" {
 		return nil // Not enough data yet
 	}
 
-	return s.db.Model(&model.Bobbin{}).Where("id = ?", bobbinID).
+	return db.Model(&model.Bobbin{}).Where("id = ?", bobbinID).
 		Update("final_grade", final).Error
+}
+
+// --- Dye test ---
+
+// DyeTestInput 是一条染判记录的录入参数。
+type DyeTestInput struct {
+	LotID      int64
+	SampleCode string
+	GradeCode  string
+	DefectCode string
+	Operator   string
+	TestedAt   time.Time
+	Remark     string
+}
+
+// CreateDyeTest 记录一次批次级染判，并把判定等级回写到该批次未打包的丝锭。
+//
+// 返回回写的丝锭数，便于页面直接提示"已降等 N 锭"。
+//
+// 已打包（status=packed）的丝锭不改：它们已经离开分拣/包装环节，
+// 静默改历史等级会让已出库的产品与追溯记录对不上。等级代码必须在
+// 等级表中存在——它是降等依据，不接受未定义值。
+func (s *QualityService) CreateDyeTest(in DyeTestInput) (*model.DyeTest, int64, error) {
+	if in.GradeCode == "" {
+		return nil, 0, fmt.Errorf("染判等级不能为空")
+	}
+	var grade model.Grade
+	if err := s.db.Where("code = ?", in.GradeCode).First(&grade).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, 0, fmt.Errorf("等级 %s 未在等级表中定义", in.GradeCode)
+		}
+		return nil, 0, err
+	}
+
+	now := time.Now()
+	if in.TestedAt.IsZero() {
+		in.TestedAt = now
+	}
+
+	var record model.DyeTest
+	var applied int64
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var lot model.Lot
+		if err := tx.First(&lot, in.LotID).Error; err != nil {
+			return fmt.Errorf("批次不存在（lot_id=%d）: %w", in.LotID, err)
+		}
+		record = model.DyeTest{
+			LotID:      lot.ID,
+			LotCode:    lot.Code,
+			SampleCode: in.SampleCode,
+			GradeCode:  in.GradeCode,
+			DefectCode: in.DefectCode,
+			Operator:   in.Operator,
+			TestedAt:   in.TestedAt,
+			Remark:     in.Remark,
+			CreatedAt:  now,
+		}
+		if err := tx.Create(&record).Error; err != nil {
+			return err
+		}
+
+		res := tx.Model(&model.Bobbin{}).
+			Where("lot_id = ? AND status <> ?", lot.ID, "packed").
+			Updates(map[string]any{
+				"dye_grade":  in.GradeCode,
+				"updated_at": now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		applied = res.RowsAffected
+
+		var ids []int64
+		if err := tx.Model(&model.Bobbin{}).
+			Where("lot_id = ? AND status <> ?", lot.ID, "packed").
+			Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := computeFinalGradeWith(tx, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return &record, applied, nil
+}
+
+// ListDyeTests 按批次查染判记录，按判定时间倒序。
+func (s *QualityService) ListDyeTests(lotID int64) ([]model.DyeTest, error) {
+	var tests []model.DyeTest
+	q := s.db.Model(&model.DyeTest{})
+	if lotID > 0 {
+		q = q.Where("lot_id = ?", lotID)
+	}
+	err := q.Order("id DESC").Limit(200).Find(&tests).Error
+	return tests, err
 }
 
 // --- Grades & Defects ---
