@@ -271,7 +271,7 @@ func TestProcessDoffing_RejectsEndedLot(t *testing.T) {
 	}
 
 	svc := NewProductionService(db)
-	if _, err := svc.ProcessDoffing(line.ID, lot.ID, "L01/W1/left", 1, 8, time.Now()); err == nil {
+	if _, _, err := svc.ProcessDoffing(line.ID, lot.ID, "L01/W1/left", 1, 8, time.Now()); err == nil {
 		t.Fatal("已结批的批次不得再接收落筒")
 	}
 
@@ -295,7 +295,7 @@ func TestProcessDoffing_RejectsUnknownLot(t *testing.T) {
 	}
 
 	svc := NewProductionService(db)
-	if _, err := svc.ProcessDoffing(line.ID, 999999, "L01/W1/left", 1, 8, time.Now()); err == nil {
+	if _, _, err := svc.ProcessDoffing(line.ID, 999999, "L01/W1/left", 1, 8, time.Now()); err == nil {
 		t.Fatal("批次不存在时应报错")
 	}
 	var n int64

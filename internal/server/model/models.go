@@ -167,9 +167,12 @@ type Equipment struct {
 	InstallDate       *string `gorm:"size:10" json:"install_date,omitempty"`
 	Manufacturer      string  `gorm:"size:64" json:"manufacturer"`
 	TotalCycles       int64   `gorm:"default:0" json:"total_cycles"`
-	Rows              int     `json:"rows"`
-	Cols              int     `json:"cols"`
-	SlotLabels        string  `gorm:"type:text" json:"slot_labels"`
+	// WinderName 是该设备对应的机位名（如 WDC-L01/W1/left），
+	// 落筒事件按它累计运行圈数。为空时按设备编码约定回退匹配。
+	WinderName string `gorm:"size:64" json:"winder_name,omitempty"`
+	Rows       int    `json:"rows"`
+	Cols       int    `json:"cols"`
+	SlotLabels string `gorm:"type:text" json:"slot_labels"`
 }
 
 type Vehicle struct {
@@ -224,8 +227,11 @@ type MaintenancePlan struct {
 	CounterThreshold *int64     `json:"counter_threshold,omitempty"`
 	WarnBeforeHours  int        `gorm:"default:48" json:"warn_before_hours"`
 	LastDoneAt       *time.Time `json:"last_done_at,omitempty"`
-	NextDueAt        *time.Time `json:"next_due_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
+	// LastDoneCycles 是上次保养时的累计圈数基线，供计数型计划计算
+	// "距上次保养又跑了多少"。区间型计划不使用。
+	LastDoneCycles int64      `gorm:"default:0" json:"last_done_cycles,omitempty"`
+	NextDueAt      *time.Time `json:"next_due_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 type MaintenanceRecord struct {

@@ -144,7 +144,10 @@ func (s *ProductionService) ListDoffings(lotID int64, page, pageSize int) ([]mod
 //
 // 幂等：唯一键 (line_id, winder_name, doff_no, lot_id) 对应旧库的
 // doffings_un，边端重传同一条事件时直接返回已有记录，不重复插锭。
-func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName string, doffNo, bobbinCount int, endTime time.Time) (*model.Doffing, error) {
+//
+// created 表示本次是否真的新建了落筒：重传命中已有记录时为 false。
+// 设备运行圈数必须按这个标志累计，否则同一条事件重传会把圈数刷高。
+func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName string, doffNo, bobbinCount int, endTime time.Time) (*model.Doffing, bool, error) {
 	doffing := &model.Doffing{
 		LineID:      lineID,
 		WinderName:  winderName,
@@ -162,12 +165,12 @@ func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName strin
 	var lot model.Lot
 	if err := s.db.Select("id", "code", "status", "end_lot").First(&lot, lotID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("批次不存在（lot_id=%d）", lotID)
+			return nil, false, fmt.Errorf("批次不存在（lot_id=%d）", lotID)
 		}
-		return nil, fmt.Errorf("查询批次失败（lot_id=%d）: %w", lotID, err)
+		return nil, false, fmt.Errorf("查询批次失败（lot_id=%d）: %w", lotID, err)
 	}
 	if lot.EndLot || lot.Status == "completed" {
-		return nil, fmt.Errorf("批次 %s 已结批，拒绝新落筒", lot.Code)
+		return nil, false, fmt.Errorf("批次 %s 已结批，拒绝新落筒", lot.Code)
 	}
 	lotCode := lot.Code
 	// 产线编码同理，而且是唯一性的一部分：批号不隐含产线，
@@ -175,13 +178,14 @@ func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName strin
 	var lineCode string
 	if err := s.db.Model(&model.ProductionLine{}).Where("id = ?", lineID).
 		Pluck("code", &lineCode).Error; err != nil {
-		return nil, fmt.Errorf("查询产线编码失败（line_id=%d）: %w", lineID, err)
+		return nil, false, fmt.Errorf("查询产线编码失败（line_id=%d）: %w", lineID, err)
 	}
 	ident, err := bobbincode.ParseWinderName(winderName)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
+	created := false
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(doffing)
 		if res.Error != nil {
@@ -201,6 +205,7 @@ func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName strin
 			*doffing = existing
 			return nil
 		}
+		created = true
 		// Create bobbins for this doffing
 		for i := 1; i <= bobbinCount; i++ {
 			// 编码里带落筒时刻：落筒号会循环，只靠它无法区分
@@ -225,7 +230,7 @@ func (s *ProductionService) ProcessDoffing(lineID, lotID int64, winderName strin
 		return nil
 	})
 
-	return doffing, err
+	return doffing, created, err
 }
 
 // --- Bobbins ---

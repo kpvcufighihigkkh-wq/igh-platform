@@ -21,6 +21,8 @@ type Dispatcher struct {
 	order      *service.OrderService
 	warehouse  *service.WarehouseService
 	alarm      *service.AlarmService
+	// maintenance 用于落筒后累计设备运行圈数（保养台账的数据源）
+	maintenance *service.MaintenanceService
 	// erp 为空表示未启用 ERP 集成（或配置为 disabled）。
 	// 允许为 nil：绝大多数现场不开 ERP。
 	erp *service.ERPService
@@ -44,12 +46,13 @@ func NewDispatcher(db *gorm.DB, modules config.Modules, erp *service.ERPService,
 	production.SetGeometry(service.NewSiteGeometry(db))
 
 	d := &Dispatcher{
-		production: production,
-		alarm:      service.NewAlarmService(db),
-		erp:        erp,
-		erpTables:  make(map[string]bool, len(erpTables)),
-		modules:    modules,
-		db:         db,
+		production:  production,
+		alarm:       service.NewAlarmService(db),
+		maintenance: service.NewMaintenanceService(db),
+		erp:         erp,
+		erpTables:   make(map[string]bool, len(erpTables)),
+		modules:     modules,
+		db:          db,
 	}
 	for _, t := range erpTables {
 		if t = strings.TrimSpace(t); t != "" {
@@ -197,13 +200,23 @@ func (d *Dispatcher) handleDoffing(event types.EdgeEvent) {
 
 	endTime := parseEventTime(p["end_time"], event.Timestamp)
 
-	doffing, err := d.production.ProcessDoffing(lineID, lotID, winderName, doffNo, bobbinCount, endTime)
+	doffing, created, err := d.production.ProcessDoffing(lineID, lotID, winderName, doffNo, bobbinCount, endTime)
 	if err != nil {
 		logger.L.Errorw("process doffing failed", "error", err)
 		return
 	}
 	logger.L.Infow("doffing processed", "id", doffing.ID, "line", lineCode,
 		"winder", winderName, "doff_no", doffNo, "bobbins", bobbinCount)
+
+	// 只有真正新建的落筒才累计设备运行圈数：重传命中已有记录时
+	// created=false，再加一次会把台账刷高，保养计划会被提前触发。
+	if created {
+		if err := d.maintenance.IncrementCycleForDoffing(lineCode, winderName); err != nil {
+			// 台账累计失败不阻断落筒主链路：落筒已入库，圈数可由后续事件补上。
+			logger.L.Warnw("increment equipment cycles failed",
+				"winder", winderName, "error", err)
+		}
+	}
 
 	// 表名 → 事件类型映射：doffing 事件写 doffings 表
 	d.enqueueERP("doffings", doffing.ID, doffing)

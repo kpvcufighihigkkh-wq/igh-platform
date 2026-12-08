@@ -90,6 +90,8 @@ const eqColumns = [
   { title: '类型', key: 'type', width: 90, render: (r: any) => dictLabel('device_type', r.type) },
   { title: '区域', key: 'station_type', width: 70, render: (r: any) => dictLabel('station_type', r.station_type) },
   { title: '产线', key: 'line_code', width: 60 },
+  // 机位名是落筒事件累计运行圈数的依据；为空时按设备编码约定回退匹配
+  { title: '机位名', key: 'winder_name', width: 150, ellipsis: { tooltip: true }, render: (r: any) => r.winder_name || '-' },
   { title: '位置', key: 'location', width: 100 },
   { title: '状态', key: 'status', width: 70, render: (r: any) => h(NTag, { type: r.status === 'running' || r.status === 'in_use' ? 'success' : r.status === 'fault' ? 'error' : 'default', size: 'small' }, () => dictLabel('device_status', r.status)) },
   { title: '累计周期', key: 'total_cycles', width: 80 },
