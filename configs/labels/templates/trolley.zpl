@@ -1,0 +1,15 @@
+^XA
+^CI28
+^PW812
+^LL1218
+^FO40,40^A0N,40,40^FDTROLLEY^FS
+^FO40,100^A0N,80,80^FD{{.TrolleyNumber}}^FS
+^FO40,200^GB730,3,3^FS
+^FO40,230^A0N,30,30^FDLot: {{.LotCode}}^FS
+^FO40,275^A0N,30,30^FDLine: {{.LineCode}}^FS
+^FO40,320^A0N,30,30^FDDoffings: {{.DoffCount}}, Bobbins: {{.BobbinCount}}^FS
+^FO40,365^A0N,30,30^FDRFID: {{.RFID}}^FS
+^FO40,410^A0N,30,30^FDLoaded: {{.LoadingTime}}^FS
+^FO40,455^A0N,26,26^FD{{.Timestamp}}^FS
+^FO80,530^BY3^BCN,180,Y,N,N^FD{{.BarCode}}^FS
+^XZ

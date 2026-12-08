@@ -85,3 +85,11 @@ edge:
   # 失败会在日志里记 error，可从 /edge/print 补打。
   #
   # bobbin_label_printer: "label-bobbin-01"
+
+  # 丝车标签打印机编码（对应下面 printers 段里的 code）。
+  #
+  # 留空 = 装车后不打印丝车标签，这是默认值。
+  # 触发点固定在装车成功：车上落筒集合此时确定，之后再打容易贴错。
+  # 打印失败不影响装车事实，只记 warn 日志。
+  #
+  # trolley_label_printer: "label-trolley-01"

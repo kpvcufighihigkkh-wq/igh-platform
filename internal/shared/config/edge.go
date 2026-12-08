@@ -45,6 +45,13 @@ type EdgeSection struct {
 	// 打印失败**不影响**落筒事件上报——丝锭已经真实产出了，
 	// 数据比纸重要。失败只打 error 日志，现场可从 /edge/print 补打。
 	BobbinLabelPrinter string `mapstructure:"bobbin_label_printer"`
+	// TrolleyLabelPrinter 是料车（丝车）标签打印机的编码（对应 printers 段的 code）。
+	//
+	// 留空表示装车后不打印丝车标签。协议要求"每两个通道配一台丝车标签机"，
+	// 具体贴哪一面、尺寸多少仍以现场确认为准；这里先用默认模板出图，
+	// 模板可随 labels/templates 一起替换，不影响打印链路。
+	// 打印失败不影响装车事实：车已经装满，数据比纸重要，失败只记日志。
+	TrolleyLabelPrinter string `mapstructure:"trolley_label_printer"`
 }
 
 type EdgeHTTP struct {

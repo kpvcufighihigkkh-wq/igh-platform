@@ -11,6 +11,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/igh-platform/igh-platform/internal/edge/outbox"
+	"github.com/igh-platform/igh-platform/internal/edge/printer"
+	"github.com/igh-platform/igh-platform/internal/shared/config"
+	"github.com/igh-platform/igh-platform/internal/shared/logger"
 	"github.com/igh-platform/igh-platform/internal/shared/model"
 	"github.com/igh-platform/igh-platform/internal/shared/types"
 	"gorm.io/gorm"
@@ -19,6 +22,9 @@ import (
 type handler struct {
 	db     *gorm.DB
 	edgeID string
+	// prt 与 cfg 用于装车后打印丝车标签；二者任一为空时跳过打印
+	prt *printer.Client
+	cfg *config.EdgeConfig
 }
 
 func (h *handler) listLots(c *gin.Context) {
@@ -328,7 +334,66 @@ func (h *handler) loadTrolley(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, types.Response{Code: 500, Message: err.Error()})
 		return
 	}
+	// 装车已成功落库并入队，标签打印失败不影响这次装车事实。
+	h.printTrolleyLabel(trolley)
 	c.JSON(http.StatusOK, types.Response{Code: 0, Data: trolley})
+}
+
+// printTrolleyLabel 打印丝车标签。
+//
+// 触发点固定在"装车成功"：车上的落筒集合在这一次确定，之后再打就可能是
+// 二次装车后的另一份内容，现场容易贴错。未配置打印机时静默跳过——
+// 有些工位人工贴标，不该因此让装车接口报错。
+func (h *handler) printTrolleyLabel(t model.Trolley) {
+	if h.prt == nil || h.cfg == nil || h.cfg.Edge.TrolleyLabelPrinter == "" {
+		return
+	}
+
+	ids, err := parseDoffingIDs(t.DoffingIDs)
+	if err != nil {
+		logger.L.Warnw("trolley label skipped: bad doffing ids",
+			"trolley", t.Number, "error", err)
+		return
+	}
+
+	var lineCode, lotCode string
+	if t.LineID != nil {
+		h.db.Model(&model.ProductionLine{}).Where("id = ?", *t.LineID).Pluck("code", &lineCode)
+	}
+	if t.LotID != nil {
+		h.db.Model(&model.Lot{}).Where("id = ?", *t.LotID).Pluck("code", &lotCode)
+	}
+	var bobbinCount int64
+	if len(ids) > 0 {
+		h.db.Model(&model.Bobbin{}).Where("doffing_id IN ?", ids).Count(&bobbinCount)
+	}
+
+	data := struct {
+		TrolleyNumber int
+		LotCode       string
+		LineCode      string
+		DoffCount     int
+		BobbinCount   int64
+		RFID          string
+		LoadingTime   string
+		Timestamp     string
+		BarCode       string
+	}{
+		TrolleyNumber: t.Number,
+		LotCode:       lotCode,
+		LineCode:      lineCode,
+		DoffCount:     len(ids),
+		BobbinCount:   bobbinCount,
+		RFID:          t.RFID,
+		LoadingTime:   t.LoadingTime.Format("2006/01/02 15:04"),
+		Timestamp:     time.Now().Format("2006/01/02 15:04"),
+		// 条码用车号的十进制字符串：现场扫码枪读的是车号
+		BarCode: strconv.Itoa(t.Number),
+	}
+	if err := h.prt.PrintTemplate(h.cfg.Edge.TrolleyLabelPrinter, "trolley", data); err != nil {
+		logger.L.Warnw("trolley label print failed",
+			"trolley", t.Number, "printer", h.cfg.Edge.TrolleyLabelPrinter, "error", err)
+	}
 }
 
 // parseDoffingIDs 解析前端传来的逗号分隔落筒 id。

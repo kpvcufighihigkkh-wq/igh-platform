@@ -21,6 +21,8 @@ type Plugin struct {
 	pending []types.EdgeEvent
 	// cfg 启动时注入，提供线路编码等上报中心所需的信息
 	cfg *config.EdgeConfig
+	// prt 由 app 在构造后注入，用于装车后打印丝车标签
+	prt *printer.Client
 }
 
 // Configure 注入边端配置。
@@ -44,6 +46,7 @@ func (p *Plugin) Type() string { return "winding" }
 // 只注入打印机：落筒工位不参与打标握手（那是外检的事），
 // 也不向 PLC 写值（落筒只读 PLC）。
 func (p *Plugin) SetRuntime(db *gorm.DB, prt *printer.Client) {
+	p.prt = prt
 	if p.points != nil {
 		p.points.SetPrinter(prt)
 	}
@@ -82,6 +85,8 @@ func (p *Plugin) RegisterRoutes(rg *gin.RouterGroup, db *gorm.DB) {
 	if p.cfg != nil {
 		h.edgeID = p.cfg.Edge.ID
 	}
+	h.prt = p.prt
+	h.cfg = p.cfg
 
 	rg.GET("/lots", h.listLots)
 	rg.GET("/lots/:id", h.getLot)
