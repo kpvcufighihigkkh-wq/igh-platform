@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/gin-gonic/gin"
+	edgealarm "github.com/igh-platform/igh-platform/internal/edge/alarm"
 	edgeconfig "github.com/igh-platform/igh-platform/internal/edge/config"
 	"github.com/igh-platform/igh-platform/internal/edge/database"
 	"github.com/igh-platform/igh-platform/internal/edge/ha"
@@ -74,22 +75,31 @@ func New(cfg *config.EdgeConfig) (*Edge, error) {
 
 	plcMgr := plc.NewManager(cfg)
 
+	// 告警规则同样以"已生效的现场配置"为准：restart 后不能回退到空规则，
+	// 否则现场明明配了告警，重启后异常就不报了。
+	applied := cfgMgr.Applied()
+	alarmEval := edgealarm.NewEvaluator(nil)
+	if applied != nil {
+		alarmEval.SetRules(applied.Alarms)
+	}
+
 	// 启动时优先使用"已生效的现场配置"里的点表。
 	//
 	// 仓库里的 YAML 只是初始数据；现场在中心页面上改过并应用之后，
 	// 那份配置才是权威。否则边端一重启就回退到旧点表，
 	// 现场改的东西会"莫名其妙消失"。
-	if applied := cfgMgr.Applied(); applied != nil && len(applied.PLC) > 0 {
+	if applied != nil && len(applied.PLC) > 0 {
 		logger.L.Infow("using applied site config for PLC devices",
 			"version", applied.Version, "devices", len(applied.PLC))
 		plcMgr.Reload(applied.PLC)
 	}
 
-	// 现场配置生效时重建 PLC 设备表。
+	// 现场配置生效时重建 PLC 设备表与告警规则。
 	//
 	// 只有人工点"应用"才会走到这里（配置管理器会先暂存再等确认），
 	// 所以产线运行中不会因为中心推了新版本就突然换地址读数据。
 	cfgMgr.OnApply(func(doc *siteconfig.Document) {
+		alarmEval.SetRules(doc.Alarms)
 		if len(doc.PLC) == 0 {
 			return
 		}
@@ -97,6 +107,10 @@ func New(cfg *config.EdgeConfig) (*Edge, error) {
 	})
 
 	plcMgr.SetEventHandler(func(deviceCode string, data map[string]any) {
+		// 告警先求值：它只依赖本次点表快照，与工位业务事件互不影响。
+		for _, evt := range alarmEval.Evaluate(deviceCode, data) {
+			syncEngine.EnqueueEvent(evt)
+		}
 		if evt := p.OnPLCEvent(deviceCode, data); evt != nil {
 			syncEngine.EnqueueEvent(*evt)
 		}

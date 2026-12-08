@@ -102,6 +102,20 @@
             </div>
           </n-tab-pane>
 
+          <!-- ============ 告警规则 ============ -->
+          <n-tab-pane name="alarms" :tab="`告警规则 (${doc.alarms?.length || 0})`">
+            <n-alert type="info" :bordered="false" style="margin-bottom:12px">
+              规则指向点表字段：边端读到该字段由正常变异常（bool 为 true、数值非 0）时上报一条告警，
+              恢复为正常时自动消除。点位从点表字段中选择，保存时后端会再核对一次。
+            </n-alert>
+            <n-space style="margin-bottom:12px">
+              <n-button size="small" @click="addAlarm">添加规则</n-button>
+              <span class="hint">同一设备内告警编码不能重复：中心靠「设备 + 编码」关联告警与恢复。</span>
+            </n-space>
+            <n-data-table :columns="ruleCols" :data="doc.alarms || []" size="small" :bordered="false" max-height="420" />
+            <n-empty v-if="!doc.alarms?.length" description="尚未配置告警规则" size="small" style="margin:24px 0" />
+          </n-tab-pane>
+
           <!-- ============ 装载位置查表 ============ -->
           <n-tab-pane name="loading" tab="装载位置查表">
             <n-space align="center" style="margin-bottom:12px">
@@ -258,6 +272,7 @@ import { NInput, NInputNumber, NSelect, NButton, useMessage } from 'naive-ui'
 import http from '../../api/http'
 import {
   buildPayload as buildSitePayload,
+  expandPointKeys,
   normalizeDevice,
   normalizeLoading,
   normalizeHeads,
@@ -288,6 +303,7 @@ const doc = reactive<any>({
   plc: [],
   loading: { capacity: 24, patterns: [] },
   heads: { head_maps: [] },
+  alarms: [],
 })
 
 // 边端通过心跳上报的"已生效"版本。中心版本可能更大（已下发未应用），
@@ -322,12 +338,15 @@ async function selectNode(n: any) {
       doc.plc = (d.plc || []).map(normalizeDevice)
       doc.loading = normalizeLoading(d.loading)
       doc.heads = normalizeHeads(d.heads)
+      // 规则对象逐个复制：编辑不能反写原始文档，否则"原样回传"只剩编辑后的值
+      doc.alarms = (d.alarms || []).map((r: any) => ({ ...r }))
     } else {
       doc.version = 0
       doc.remark = ''
       doc.plc = []
       doc.loading = { capacity: 24, patterns: [] }
       doc.heads = { head_maps: [] }
+      doc.alarms = []
     }
   } catch (e: any) {
     msg.error('加载现场配置失败：' + (e?.message || e))
@@ -428,6 +447,93 @@ const pointCols = (g: any) => [
     }, () => '删除'),
   },
 ]
+
+// ---- 告警规则 ----
+// 点位下拉来自点表展开结果；后端保存时会用同一套展开逻辑再核对，
+// 两边对不上会直接报"点位不存在"，不会留下静默不生效的规则。
+const deviceOptions = computed(() =>
+  (doc.plc || []).filter((d: any) => d.code).map((d: any) => ({ label: d.code, value: d.code })),
+)
+
+function pointOptions(deviceCode: string): string[] {
+  const dev = (doc.plc || []).find((d: any) => d.code === deviceCode)
+  return dev ? expandPointKeys(dev) : []
+}
+
+const levelOptions = [
+  { label: '紧急', value: 'urgent' },
+  { label: '重要', value: 'important' },
+  { label: '一般', value: 'normal' },
+]
+
+const ruleCols = [
+  {
+    title: '设备', key: 'device', width: 150,
+    render: (row: any) => h(NSelect, {
+      value: row.device, size: 'small', filterable: true, options: deviceOptions.value,
+      'onUpdate:value': (v: string) => {
+        row.device = v
+        // 换设备后原点位通常不存在，清掉避免保存时才报错
+        if (!pointOptions(v).includes(row.point)) row.point = ''
+      },
+    }),
+  },
+  {
+    title: '点位', key: 'point', width: 240,
+    render: (row: any) => h(NSelect, {
+      value: row.point || null, size: 'small', filterable: true, clearable: true,
+      options: pointOptions(row.device).map((k) => ({ label: k, value: k })),
+      placeholder: row.device ? '选择点表字段' : '先选设备',
+      'onUpdate:value': (v: string | null) => { row.point = v || '' },
+    }),
+  },
+  {
+    title: '告警编码', key: 'code', width: 140,
+    render: (row: any) => h(NInput, {
+      value: row.code, size: 'small', placeholder: '如 ALM-01',
+      'onUpdate:value': (v: string) => { row.code = v },
+    }),
+  },
+  {
+    title: '级别', key: 'level', width: 100,
+    render: (row: any) => h(NSelect, {
+      value: row.level || 'normal', size: 'small', options: levelOptions,
+      'onUpdate:value': (v: string) => { row.level = v },
+    }),
+  },
+  {
+    title: '告警文案', key: 'message',
+    render: (row: any) => h(NInput, {
+      value: row.message, size: 'small', placeholder: '留空用点位与取值',
+      'onUpdate:value': (v: string) => { row.message = v },
+    }),
+  },
+  {
+    title: '处理建议', key: 'suggestion', width: 180,
+    render: (row: any) => h(NInput, {
+      value: row.suggestion, size: 'small', placeholder: '可留空',
+      'onUpdate:value': (v: string) => { row.suggestion = v },
+    }),
+  },
+  {
+    title: '', key: 'op', width: 56,
+    render: (row: any) => h(NButton, {
+      size: 'tiny', text: true, type: 'error',
+      onClick: () => { doc.alarms.splice(doc.alarms.indexOf(row), 1) },
+    }, () => '删除'),
+  },
+]
+
+function addAlarm() {
+  doc.alarms.push({
+    device: deviceOptions.value[0]?.value || '',
+    point: '',
+    code: '',
+    level: 'normal',
+    message: '',
+    suggestion: '',
+  })
+}
 
 // ---- 装载表 ----
 const loadingCols = [

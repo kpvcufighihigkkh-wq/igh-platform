@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"time"
 
 	"github.com/igh-platform/igh-platform/internal/server/model"
@@ -62,6 +63,22 @@ func (s *AlarmService) ActiveCount() (int64, error) {
 }
 
 func (s *AlarmService) ProcessAlarmEvent(sourceType, sourceID, alarmCode, level, message, suggestion string) (*model.Alarm, error) {
+	// 同一条告警在解决前重复上报时复用已有记录。
+	//
+	// 边端重启或配置重新生效后，首条读数若仍处于异常，会把同一条告警
+	// 再报一次。这不是新故障，直接新建会在异常管理里堆出一串重复行，
+	// 现场无法判断到底发生了几次。
+	var existing model.Alarm
+	err := s.db.Where("alarm_code = ? AND source_id = ? AND status IN ?",
+		alarmCode, sourceID, []string{"active", "acknowledged"}).
+		Order("id DESC").First(&existing).Error
+	if err == nil {
+		return &existing, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+
 	alarm := &model.Alarm{
 		SourceType: sourceType,
 		SourceID:   sourceID,

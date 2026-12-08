@@ -152,3 +152,51 @@ func findDevice(t *testing.T, devices []config.PLCDevice, code string) *config.P
 	t.Fatalf("设备 %s 不在配置里", code)
 	return nil
 }
+
+// 告警规则跟点表一起落在同一份 JSON 里。这里走完整的保存 → 读取，
+// 守住"规则能存进去、读回来不丢字段"这条链路（边端靠它判断告警起落）。
+func TestSaveSiteConfig_AlarmsRoundTrip(t *testing.T) {
+	svc := NewEdgeConfigService(siteConfigDB(t))
+	edgeCode := "dev-edge-alarm"
+
+	doc := &siteconfig.Document{
+		PLC: []config.PLCDevice{{
+			Code: "winder-L01", Host: "10.0.0.10", Port: 102,
+			PollGroups: []config.PLCPollGroup{{
+				Name: "status", DB: 1, Start: 0, Length: 2,
+				Points: []config.PLCPoint{{Name: "Alarm", Offset: 0, Type: "bool", Bit: 0}},
+			}},
+		}},
+		Alarms: []siteconfig.AlarmRule{{
+			Device:     "winder-L01",
+			Point:      "status/Alarm",
+			Code:       "ALM-01",
+			Level:      "urgent",
+			Message:    "断丝",
+			Suggestion: "检查丝路",
+		}},
+	}
+
+	version, problems, err := svc.SaveSiteConfig(edgeCode, doc, "tester")
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if len(problems) > 0 {
+		t.Fatalf("校验失败：%v", problems)
+	}
+	if version != 1 {
+		t.Fatalf("version = %d, want 1", version)
+	}
+
+	got, err := svc.GetSiteConfig(edgeCode)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if len(got.Alarms) != 1 {
+		t.Fatalf("alarms = %+v, want 1 条", got.Alarms)
+	}
+	want := doc.Alarms[0]
+	if got.Alarms[0] != want {
+		t.Fatalf("规则读回不一致：got %+v want %+v", got.Alarms[0], want)
+	}
+}

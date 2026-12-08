@@ -167,7 +167,40 @@ export function buildPayload(doc: AnyObj, original?: AnyObj | null): AnyObj {
   payload.heads = doc.heads?.head_maps?.length
     ? { ...(original?.heads || {}), ...doc.heads }
     : null
+  payload.alarms = (doc.alarms || []).map((r: AnyObj) => ({ ...r }))
   return payload
+}
+
+// expandPointKeys 展开一个设备的点地址键，与后端 config.ExpandGroup 一致。
+//
+// 告警规则按这个键匹配边端 /edge/plc/values 的快照；后端保存时会再校验
+// 一次，这里只负责把"能选的键"列出来，不参与取值判断。
+// 形态：group/field、group/W1/field、group/W1/left/field。
+export function expandPointKeys(dev: AnyObj): string[] {
+  const out: string[] = []
+  for (const g of dev?.poll_groups || []) {
+    const group = g?.name ?? ''
+    const repeat = g?.repeat
+    // 与 buildGroup 的判定保持一致：只有真正会写进配置的 repeat 才按锭位展开
+    const hasRepeat = !!g?._hadRepeat || (repeat?.count || 0) > 0 || (repeat?.stride || 0) > 0
+    const names = (g?.points || []).map((p: AnyObj) => p?.name).filter(Boolean)
+    if (!hasRepeat) {
+      for (const name of names) out.push(`${group}/${name}`)
+      continue
+    }
+    const count = repeat?.count || 0
+    for (let i = 1; i <= count; i++) {
+      if (g?._single) {
+        for (const name of names) out.push(`${group}/W${i}/${name}`)
+      } else {
+        for (const name of names) {
+          out.push(`${group}/W${i}/left/${name}`)
+          out.push(`${group}/W${i}/right/${name}`)
+        }
+      }
+    }
+  }
+  return out
 }
 
 // pointAbsoluteOffset 是现场核对地址用的绝对字节偏移。
