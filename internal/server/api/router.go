@@ -97,17 +97,17 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 	// Management (JWT)
 	mgmt := v1.Group("", middleware.JWTAuth())
 	{
-		mgmt.GET("/ws", handleWebSocket(hub))
-		// 边端操作上行里需要人工核对的记录（只读）。
-		mgmt.GET("/edge/ops/dead", handleEdgeOpsDead(db))
+		// 实时推送与边端待核对记录：只读资源，按读权限放行。
+		mgmt.GET("/ws", middleware.RequireModule("stats"), handleWebSocket(hub))
+		mgmt.GET("/edge/ops/dead", middleware.RequireModule("edge"), handleEdgeOpsDead(db))
 
 		// System (always enabled)
-		mgmt.GET("/system/modules", handleModules(cfg))
+		mgmt.GET("/system/modules", middleware.RequireModule("settings"), handleModules(cfg))
 
 		// Alarms (always enabled)
 		alarmSvc := service.NewAlarmService(db)
 		alarmHandler := alarm.NewHandler(alarmSvc)
-		alarmHandler.RegisterRoutes(mgmt)
+		alarmHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("alarm")))
 
 		// Labels (always enabled)
 		// 打印机列表来自 project.yaml 的 printers，前端只传编码，
@@ -120,76 +120,76 @@ func NewRouter(cfg *config.ProjectConfig, hub *ws.Hub, db *gorm.DB, dbPool *data
 		}
 		labelSvc := service.NewLabelService(config.ConfigDir(), labelPrinters)
 		labelHandler := label.NewHandler(labelSvc)
-		labelHandler.RegisterRoutes(mgmt)
+		labelHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("label")))
 
-		// Winding/Production (guarded by winding module)
+		// Winding/Production (guarded by winding module + production permission)
 		prodSvc := service.NewProductionService(db)
 		prodHandler := production.NewHandler(prodSvc)
-		prodHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "winding", c) })
+		prodHandler.RegisterRoutes(mgmt, apiGuard(cfg, "winding", "production"))
 
 		// Quality
 		qualSvc := service.NewQualityService(db)
 		qualHandler := quality.NewHandler(qualSvc)
-		qualHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "quality", c) })
+		qualHandler.RegisterRoutes(mgmt, apiGuard(cfg, "quality", "quality"))
 
 		visionSvc := service.NewVisionService(visionConfig(cfg))
 		visionHandler := vision.NewHandler(qualSvc, visionSvc)
-		visionHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "quality", c) })
+		visionHandler.RegisterRoutes(mgmt, apiGuard(cfg, "quality", "quality"))
 
 		// Warehouse
 		whSvc := service.NewWarehouseService(db)
 		whHandler := warehouse.NewHandler(whSvc, cfg.Archive.EventDays)
-		whHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "warehouse", c) })
+		whHandler.RegisterRoutes(mgmt, apiGuard(cfg, "warehouse", "warehouse"))
 
 		// Packaging
 		orderSvc := service.NewOrderService(db)
 		orderHandler := order.NewHandler(orderSvc)
-		orderHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "packaging", c) })
+		orderHandler.RegisterRoutes(mgmt, apiGuard(cfg, "packaging", "packaging"))
 
 		// ERP
 		// 服务由 main 构造后注入：dispatcher 入队与这里查询/重试必须用同一份配置，
 		// 否则会出现"入队按 A 配置、推送按 B 配置"的漂移。
 		erpHandler := erp.NewHandler(erpSvc)
-		erpHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "erp", c) })
+		erpHandler.RegisterRoutes(mgmt, apiGuard(cfg, "erp", "erp"))
 
 		// Maintenance
 		mtSvc := service.NewMaintenanceService(db)
 		mtHandler := maintenance.NewHandler(mtSvc)
-		mtHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "maintenance", c) })
+		mtHandler.RegisterRoutes(mgmt, apiGuard(cfg, "maintenance", "maintenance"))
 
 		// Edge management (always enabled)
 		edgeHandler := edgemgmt.NewHandler(edgeSvc, cfgSvc, relSvc)
-		edgeHandler.RegisterRoutes(mgmt)
+		edgeHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("edge")))
 
 		// Devices (always enabled)
 		deviceHandler := device.NewHandler(db)
-		deviceHandler.RegisterRoutes(mgmt)
+		deviceHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("device")))
 
 		// Vehicles
 		vehicleHandler := vehicle.NewHandler(db)
-		vehicleHandler.RegisterRoutes(mgmt, func(c *gin.Context) { moduleGuard(cfg, "vehicle", c) })
+		vehicleHandler.RegisterRoutes(mgmt, apiGuard(cfg, "vehicle", "vehicle"))
 
 		// Stats (always enabled)
 		statsSvc := service.NewStatsService(db)
 		statsHandler := stats.NewHandler(statsSvc)
-		statsHandler.RegisterRoutes(mgmt)
+		statsHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("stats")))
 
 		// 追溯（always enabled）
 		// 跨越生产/仓库/包装三个模块，所以不挂 moduleGuard：
 		// 客户投诉查货时，不该因为某个模块被关掉就查不出结果。
 		traceSvc := service.NewTraceService(db)
-		trace.NewHandler(traceSvc).RegisterRoutes(mgmt)
+		trace.NewHandler(traceSvc).RegisterRoutes(mgmt.Group("", middleware.RequireModule("trace")))
 
 		// Admin (always enabled)
 		adminHandler := admin.NewHandler(adminSvc, cfg, logPath, archiver, haManager)
-		adminHandler.RegisterRoutes(mgmt)
+		adminHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("settings")))
 
 		// 用户与角色管理（always enabled）
 		// 不挂在 AdminHandler 里是因为它有自己的角色校验要求，
 		// 而 admin 那组是"登录即可用的配置项"。
 		userSvc := service.NewUserService(db)
 		userHandler := user.NewHandler(userSvc)
-		userHandler.RegisterRoutes(mgmt)
+		userHandler.RegisterRoutes(mgmt.Group("", middleware.RequireModule("user")))
 	}
 
 	// 托管管理端前端。<配置目录>/ui/index.html
@@ -216,26 +216,42 @@ func visionConfig(cfg *config.ProjectConfig) service.VisionConfig {
 }
 
 func moduleGuard(cfg *config.ProjectConfig, module string, c *gin.Context) {
-	enabled := false
+	if !moduleEnabled(cfg, module) {
+		c.AbortWithStatusJSON(403, gin.H{"code": 403, "message": "模块未启用: " + module})
+	}
+}
+
+// apiGuard 把"模块开关"和"角色权限"合成一个守卫。
+//
+// 两件事必须都通过：模块关着时接口本来就该 403；
+// 模块开着但这个人没有写权限时同样要拦。分开实现是为了让 403 的原因可辨——
+// 模块未启用的提示是给实施人员的，角色无权的提示是给操作人员的。
+func apiGuard(cfg *config.ProjectConfig, module, permModule string) func(*gin.Context) {
+	return func(c *gin.Context) {
+		moduleGuard(cfg, module, c)
+		if c.IsAborted() {
+			return
+		}
+		middleware.EnforceModule(c, permModule)
+	}
+}
+
+func moduleEnabled(cfg *config.ProjectConfig, module string) bool {
 	switch module {
 	case "winding":
-		enabled = cfg.Modules.Winding
+		return cfg.Modules.Winding
 	case "quality":
-		enabled = cfg.Modules.Quality
+		return cfg.Modules.Quality
 	case "warehouse":
-		enabled = cfg.Modules.Warehouse
+		return cfg.Modules.Warehouse
 	case "packaging":
-		enabled = cfg.Modules.Packaging
+		return cfg.Modules.Packaging
 	case "erp":
-		enabled = cfg.Modules.ERP
+		return cfg.Modules.ERP
 	case "maintenance":
-		enabled = cfg.Modules.Maintenance
+		return cfg.Modules.Maintenance
 	case "vehicle":
-		enabled = cfg.Modules.Vehicle
+		return cfg.Modules.Vehicle
 	}
-	if !enabled {
-		c.AbortWithStatusJSON(403, gin.H{"code": 403, "message": "模块未启用: " + module})
-		return
-	}
-	c.Next()
+	return false
 }
